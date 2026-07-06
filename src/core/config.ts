@@ -28,6 +28,16 @@ function getConfigPath() { return configPath(); }
 export interface GBrainConfig {
   engine: 'postgres' | 'pglite';
   database_url?: string;
+  /**
+   * Optional explicit direct/session connection URL for the DDL + bulk pool
+   * (Supabase: the IPv4 session pooler on port 5432). Overrides the auto-
+   * derived direct host, which on Supabase is `db.<ref>.supabase.co` — an
+   * IPv6-only endpoint unreachable on IPv4-only networks. Persists the fix in
+   * config.json so DDL/bulk paths (migrate, reindex, nightly dream) don't need
+   * a shell-exported `GBRAIN_DIRECT_DATABASE_URL` (which stays as a fallback
+   * when this field is unset). Precedence: this field > env var > auto-derive.
+   */
+  direct_database_url?: string;
   database_path?: string;
   openai_api_key?: string;
   anthropic_api_key?: string;
@@ -828,6 +838,7 @@ export const KNOWN_CONFIG_KEYS: readonly string[] = [
   // File-plane (GBrainConfig static fields)
   'engine',
   'database_url',
+  'direct_database_url',
   'database_path',
   'openai_api_key',
   'anthropic_api_key',
@@ -1032,6 +1043,7 @@ export function toEngineConfig(config: GBrainConfig): EngineConfig {
   return {
     engine: config.engine,
     database_url: config.database_url,
+    direct_database_url: config.direct_database_url,
     database_path: config.database_path,
   };
 }

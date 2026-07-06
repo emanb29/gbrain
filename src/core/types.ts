@@ -1633,6 +1633,12 @@ export interface HybridSearchMeta {
 // Config
 export interface EngineConfig {
   database_url?: string;
+  /**
+   * Explicit direct/session connection URL for the DDL + bulk pool. When set,
+   * overrides ConnectionManager's auto-derived direct host (Supabase's
+   * IPv6-only `db.<ref>.supabase.co`). Sourced from `config.direct_database_url`.
+   */
+  direct_database_url?: string;
   database_path?: string;
   engine?: 'postgres' | 'pglite';
 }
