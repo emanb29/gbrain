@@ -255,6 +255,20 @@ export interface Recipe {
   /** One-line description of setup (shown in wizard + env subcommand). */
   setup_hint?: string;
   /**
+   * Optional cap on simultaneous in-flight HTTP requests to this provider,
+   * enforced by an in-process per-provider semaphore at the `fetch` layer
+   * (openai-compatible recipes only). Set when a provider/subscription hard-
+   * limits concurrency (e.g. a Featherless plan that allows one in-flight
+   * DeepSeek call). Fan-out callers (dream, batch enrichment, parallel
+   * queries) then serialize instead of tripping the provider's rate limit.
+   *
+   * Semantics: strictly leaf-scoped — the semaphore wraps only the outbound
+   * fetch, which never re-enters the gateway, so it cannot deadlock. In-
+   * process only (one gbrain process; the PGLite engine already single-locks
+   * the DB across processes). Undefined/0 = unlimited (no wrapper installed).
+   */
+  max_concurrency?: number;
+  /**
    * v0.32 (D12=A): unified auth resolver across embed / expansion / chat
    * touchpoints. Returns the header name (`Authorization`, `api-key`, etc.)
    * and the full header value (for Bearer-style providers, include the

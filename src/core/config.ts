@@ -41,6 +41,20 @@ export interface GBrainConfig {
    * merge → buildGatewayConfig env dict → recipe reads ZEROENTROPY_API_KEY.
    */
   zeroentropy_api_key?: string;
+  /**
+   * Google Generative AI (Gemini) API key. File-plane slot so a Gemini
+   * embedding/expansion/chat model works without exporting the key into the
+   * shell environment — `buildGatewayConfig` folds it into the gateway env as
+   * GOOGLE_GENERATIVE_AI_API_KEY at call time (process.env still wins).
+   */
+  google_api_key?: string;
+  /**
+   * Featherless API key. File-plane slot, folded into the gateway env as
+   * FEATHERLESS_API_KEY by `buildGatewayConfig` (process.env still wins). Lets
+   * the Featherless recipe authenticate from ~/.gbrain/config.json without a
+   * shell-exported secret.
+   */
+  featherless_api_key?: string;
   /** AI gateway config (v0.14+). v0.36+ default: "zeroentropyai:zembed-1" / 1280 / "anthropic:claude-haiku-4-5-20251001". */
   embedding_model?: string;
   embedding_dimensions?: number;
@@ -526,6 +540,8 @@ export function loadConfig(): GBrainConfig | null {
     ...(process.env.OPENAI_API_KEY ? { openai_api_key: process.env.OPENAI_API_KEY } : {}),
     ...(process.env.ANTHROPIC_API_KEY ? { anthropic_api_key: process.env.ANTHROPIC_API_KEY } : {}),
     ...(process.env.ZEROENTROPY_API_KEY ? { zeroentropy_api_key: process.env.ZEROENTROPY_API_KEY } : {}),
+    ...(process.env.GOOGLE_GENERATIVE_AI_API_KEY ? { google_api_key: process.env.GOOGLE_GENERATIVE_AI_API_KEY } : {}),
+    ...(process.env.FEATHERLESS_API_KEY ? { featherless_api_key: process.env.FEATHERLESS_API_KEY } : {}),
     ...(process.env.GBRAIN_EMBEDDING_MODEL ? { embedding_model: process.env.GBRAIN_EMBEDDING_MODEL } : {}),
     ...(process.env.GBRAIN_EMBEDDING_DIMENSIONS ? { embedding_dimensions: parseInt(process.env.GBRAIN_EMBEDDING_DIMENSIONS, 10) } : {}),
     ...(process.env.GBRAIN_EXPANSION_MODEL ? { expansion_model: process.env.GBRAIN_EXPANSION_MODEL } : {}),
@@ -815,6 +831,8 @@ export const KNOWN_CONFIG_KEYS: readonly string[] = [
   'database_path',
   'openai_api_key',
   'anthropic_api_key',
+  'google_api_key',
+  'featherless_api_key',
   'embedding_model',
   'embedding_dimensions',
   'embedding_disabled',

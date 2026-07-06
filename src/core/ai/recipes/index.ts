@@ -14,6 +14,7 @@ import { openrouter } from './openrouter.ts';
 import { voyage } from './voyage.ts';
 import { litellmProxy } from './litellm-proxy.ts';
 import { deepseek } from './deepseek.ts';
+import { featherless } from './featherless.ts';
 import { groq } from './groq.ts';
 import { together } from './together.ts';
 import { llamaServer } from './llama-server.ts';
@@ -33,6 +34,7 @@ const ALL: Recipe[] = [
   voyage,
   litellmProxy,
   deepseek,
+  featherless,
   groq,
   together,
   llamaServer,

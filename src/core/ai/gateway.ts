@@ -117,6 +117,73 @@ let _config: AIGatewayConfig | null = null;
 const _modelCache = new Map<string, any>();
 
 /**
+ * Minimal FIFO counting semaphore for `Recipe.max_concurrency`. Deadlock-free
+ * by construction for our use: every `acquire()` is paired with a `release()`
+ * in a `finally`, the guarded critical section is a single leaf `fetch` (which
+ * never re-enters the gateway, so no holder ever waits on the same lock it
+ * holds), and there is exactly one lock per provider (no lock ordering / no
+ * circular wait). `release()` hands the permit directly to the next waiter to
+ * avoid a wake-up race.
+ */
+class ProviderSemaphore {
+  private permits: number;
+  private readonly waiters: Array<() => void> = [];
+  constructor(max: number) {
+    this.permits = Math.max(1, Math.floor(max));
+  }
+  async acquire(): Promise<void> {
+    if (this.permits > 0) {
+      this.permits--;
+      return;
+    }
+    await new Promise<void>((resolve) => this.waiters.push(resolve));
+    // A permit was transferred to us directly by release(); do not decrement.
+  }
+  release(): void {
+    const next = this.waiters.shift();
+    if (next) next();
+    else this.permits++;
+  }
+}
+
+/**
+ * Per-provider (recipe.id) semaphores for `max_concurrency`. Persistent for the
+ * process lifetime and stable across gateway reconfigure — the key is the
+ * stable recipe id, and clearing mid-flight could orphan an in-flight release.
+ */
+const _providerSemaphores = new Map<string, ProviderSemaphore>();
+
+/**
+ * Wrap a base `fetch` so calls to a concurrency-capped provider serialize
+ * through its semaphore. Returns the base fetch unchanged when the recipe
+ * declares no `max_concurrency` (zero behavior change for every other
+ * provider). Only ever wraps the outbound HTTP call — never any gateway logic —
+ * which is what keeps it deadlock-free (see ProviderSemaphore).
+ */
+function applyConcurrencyLimit(
+  recipe: Recipe,
+  baseFetch: typeof fetch | undefined,
+): typeof fetch | undefined {
+  const max = recipe.max_concurrency;
+  if (!max || max < 1) return baseFetch;
+  let sem = _providerSemaphores.get(recipe.id);
+  if (!sem) {
+    sem = new ProviderSemaphore(max);
+    _providerSemaphores.set(recipe.id, sem);
+  }
+  const base = baseFetch ?? ((globalThis.fetch) as typeof fetch);
+  const gate = sem;
+  return (async (input: any, init?: any) => {
+    await gate.acquire();
+    try {
+      return await base(input, init);
+    } finally {
+      gate.release();
+    }
+  }) as typeof fetch;
+}
+
+/**
  * v0.31.12 recipe-models merge: per-gateway-instance set of model ids the
  * user opted into via config. Keyed by provider id (`anthropic`, `openai`,
  * etc.). Passed into `assertTouchpoint` so native-recipe allowlist checks
@@ -408,6 +475,7 @@ export function configureGateway(config: AIGatewayConfig): void {
   };
   _modelCache.clear();
   _shrinkState.clear();
+  _expansionNoStructuredOutput.clear();
   _extendedModels.clear();
   // Register configured models so assertTouchpoint allows them even when
   // they aren't in the recipe's declared models: array (v0.31.12).
@@ -469,6 +537,7 @@ export async function reconfigureGatewayWithEngine(engine: BrainEngine): Promise
   _config = { ...cfg, expansion_model: expansionFull, chat_model: chatFull };
   _modelCache.clear();
   _shrinkState.clear();
+  _expansionNoStructuredOutput.clear();
   _extendedModels.clear();
   for (const m of [
     _config.embedding_model,
@@ -544,6 +613,7 @@ export function resetGateway(): void {
   _config = null;
   _modelCache.clear();
   _shrinkState.clear();
+  _expansionNoStructuredOutput.clear();
   _embedTransport = embedMany;
   _embedTransportInstalled = false;
   _chatTransport = null;
@@ -1237,13 +1307,14 @@ function instantiateEmbedding(recipe: Recipe, modelId: string, cfg: AIGatewayCon
       // asymmetric models there too (#1400) — a strict pass-through when no
       // input_type was threaded, so symmetric deployments see zero wire
       // change.
-      const fetchWrapper =
+      const baseFetchWrapper =
         compat.fetch ??
         (recipe.id === 'voyage'
           ? voyageCompatFetch
           : recipe.id === 'zeroentropyai'
           ? zeroEntropyCompatFetch
           : openAICompatAsymmetricFetch);
+      const fetchWrapper = applyConcurrencyLimit(recipe, baseFetchWrapper);
       const client = createOpenAICompatible({
         name: recipe.id,
         baseURL: compat.baseURL,
@@ -2140,10 +2211,11 @@ function instantiateExpansion(recipe: Recipe, modelId: string, cfg: AIGatewayCon
       const auth = applyResolveAuth(recipe, cfg, 'expansion');
       // v0.32: env-templated base URL + optional fetch wrapper.
       const compat = applyOpenAICompatConfig(recipe, cfg);
+      const fetchImpl = applyConcurrencyLimit(recipe, compat.fetch);
       return createOpenAICompatible({
         name: recipe.id,
         baseURL: compat.baseURL,
-        ...(compat.fetch ? { fetch: compat.fetch } : {}),
+        ...(fetchImpl ? { fetch: fetchImpl } : {}),
         ...auth,
       }).languageModel(modelId);
     }
@@ -2153,6 +2225,69 @@ function instantiateExpansion(recipe: Recipe, modelId: string, cfg: AIGatewayCon
 const ExpansionSchema = z.object({
   queries: z.array(z.string()).min(1).max(5),
 });
+
+/**
+ * Per-process memo of expansion models (`recipe.id:modelId`) known to reject
+ * `generateObject`'s json_schema structured output. Once learned, `expand()`
+ * skips straight to the text-completion fallback for that model. Cleared on
+ * gateway reconfigure so a model/provider swap re-probes.
+ */
+const _expansionNoStructuredOutput = new Set<string>();
+
+/**
+ * Lenient parser for the text-fallback expansion path. Accepts either a JSON
+ * array of strings (preferred — the prompt asks for it) or a plain bullet/
+ * numbered list, and returns the extracted queries. Output is still passed
+ * through `sanitizeExpansionOutput()` at the expansion.ts boundary, so this
+ * only needs to surface candidate strings, not fully trust them.
+ */
+export function parseExpansionQueryList(text: string): string[] {
+  if (!text) return [];
+  // Strip code fences the model sometimes wraps JSON in.
+  const stripped = text.replace(/```(?:json)?/gi, '').trim();
+  // 1. Preferred: first JSON array of strings.
+  const start = stripped.indexOf('[');
+  const end = stripped.lastIndexOf(']');
+  if (start !== -1 && end > start) {
+    try {
+      const arr = JSON.parse(stripped.slice(start, end + 1));
+      if (Array.isArray(arr)) {
+        const out = arr.filter((s): s is string => typeof s === 'string' && !!s.trim());
+        if (out.length > 0) return out.map(s => s.trim()).slice(0, 5);
+      }
+    } catch {
+      // fall through to line parsing
+    }
+  }
+  // 2. Fallback: newline list — strip bullets, numbering, surrounding quotes.
+  return stripped
+    .split('\n')
+    .map(line => line.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '').replace(/^["']|["'],?$/g, '').trim())
+    .filter(Boolean)
+    .slice(0, 5);
+}
+
+/**
+ * Text-completion fallback for expansion. Used when `generateObject` fails
+ * because the provider doesn't reliably support structured outputs / the
+ * `response_format` json_schema feature (several OpenAI-compatible endpoints,
+ * e.g. Featherless-hosted DeepSeek, reject it — `generateText` still works).
+ */
+async function expandViaText(model: any, query: string): Promise<string[]> {
+  const result = await generateText({
+    model,
+    abortSignal: withDefaultTimeout(undefined, AI_CHAT_TIMEOUT_MS),
+    prompt: [
+      'Rewrite the search query below into 3-4 different, related queries that would help find relevant documents.',
+      'Each rewrite should emphasize different aspects, synonyms, or framings.',
+      'Return ONLY a JSON array of strings, e.g. ["query one","query two","query three"].',
+      'Do NOT include the original query and do NOT add any prose outside the array.',
+      '',
+      `Query: ${query}`,
+    ].join('\n'),
+  });
+  return parseExpansionQueryList(result.text ?? '');
+}
 
 /**
  * Expand a search query into up to 4 related queries.
@@ -2172,22 +2307,45 @@ export async function expand(query: string): Promise<string[]> {
 
   try {
     const { model, recipe, modelId } = await resolveExpansionProvider(getExpansionModel());
-    const result = await generateObject({
-      model,
-      schema: ExpansionSchema,
-      // v0.42.20.0 (codex P0) — expansion had NO abortSignal; same stalled-socket
-      // class as chat. Default the chat timeout.
-      abortSignal: withDefaultTimeout(undefined, AI_CHAT_TIMEOUT_MS),
-      prompt: [
-        'Rewrite the search query below into 3-4 different, related queries that would help find relevant documents.',
-        'Return ONLY the JSON object. Do NOT include the original query in the result.',
-        'Each rewrite should emphasize different aspects, synonyms, or framings.',
-        '',
-        `Query: ${query}`,
-      ].join('\n'),
-    });
-
-    const expansions = result.object?.queries ?? [];
+    const structuredKey = `${recipe.id}:${modelId}`;
+    let expansions: string[];
+    if (_expansionNoStructuredOutput.has(structuredKey)) {
+      // We already learned this model rejects json_schema structured output;
+      // skip the doomed generateObject call (saves a round-trip + the SDK
+      // warning it logs) and go straight to the working text path.
+      expansions = await expandViaText(model, query);
+    } else {
+      try {
+        const result = await generateObject({
+          model,
+          schema: ExpansionSchema,
+          // v0.42.20.0 (codex P0) — expansion had NO abortSignal; same stalled-socket
+          // class as chat. Default the chat timeout.
+          abortSignal: withDefaultTimeout(undefined, AI_CHAT_TIMEOUT_MS),
+          prompt: [
+            'Rewrite the search query below into 3-4 different, related queries that would help find relevant documents.',
+            'Return ONLY the JSON object. Do NOT include the original query in the result.',
+            'Each rewrite should emphasize different aspects, synonyms, or framings.',
+            '',
+            `Query: ${query}`,
+          ].join('\n'),
+        });
+        expansions = result.object?.queries ?? [];
+      } catch (objErr) {
+        // The provider rejected structured output (json_schema response_format).
+        // Retry via a plain text completion + lenient parse before giving up —
+        // keeps expansion working on OpenAI-compatible endpoints that only
+        // support freeform/text generation (e.g. Featherless). Memoize the
+        // model so subsequent queries skip the failing structured call. Only
+        // the no-object class is memoized; other errors (auth, network) re-run
+        // the structured path next time. Re-throws to the outer catch (→
+        // original query only) if the text path also fails.
+        if ((objErr as Error)?.name === 'AI_NoObjectGeneratedError') {
+          _expansionNoStructuredOutput.add(structuredKey);
+        }
+        expansions = await expandViaText(model, query);
+      }
+    }
     // Deduplicate + include the original query
     const seen = new Set<string>();
     const all = [query, ...expansions].filter(q => {
@@ -2512,10 +2670,11 @@ function instantiateChat(recipe: Recipe, modelId: string, cfg: AIGatewayConfig):
       const auth = applyResolveAuth(recipe, cfg, 'chat');
       // v0.32: env-templated base URL + optional fetch wrapper.
       const compat = applyOpenAICompatConfig(recipe, cfg);
+      const fetchImpl = applyConcurrencyLimit(recipe, compat.fetch);
       return createOpenAICompatible({
         name: recipe.id,
         baseURL: compat.baseURL,
-        ...(compat.fetch ? { fetch: compat.fetch } : {}),
+        ...(fetchImpl ? { fetch: fetchImpl } : {}),
         ...auth,
       }).languageModel(modelId);
     }

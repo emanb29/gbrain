@@ -34,6 +34,12 @@ export function buildGatewayConfig(c: GBrainConfig): AIGatewayConfig {
   // plane field now exists (GBrainConfig type) and gets mapped here, so
   // setting it via `~/.gbrain/config.json` propagates into the gateway.
   if (c.zeroentropy_api_key) envFromConfig.ZEROENTROPY_API_KEY = c.zeroentropy_api_key;
+  // Google (Gemini) + Featherless file-plane keys, folded so a Gemini
+  // embedding model or a Featherless completion model authenticates from
+  // ~/.gbrain/config.json without the key ever entering the user's shell
+  // environment. process.env still wins (merged last below).
+  if (c.google_api_key) envFromConfig.GOOGLE_GENERATIVE_AI_API_KEY = c.google_api_key;
+  if (c.featherless_api_key) envFromConfig.FEATHERLESS_API_KEY = c.featherless_api_key;
 
   // v0.32 codex finding #4+#5 fix: thread local-server _BASE_URL env vars
   // into base_urls so the gateway hits the user's configured port. Without
