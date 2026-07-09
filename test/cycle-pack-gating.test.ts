@@ -33,7 +33,7 @@ const cycleTsSrc = readFileSync(
   'utf-8',
 );
 
-const NEW_PHASES: ReadonlyArray<CyclePhase> = ['extract_atoms', 'synthesize_concepts'];
+const NEW_PHASES: ReadonlyArray<CyclePhase> = ['extract_atoms', 'synthesize_concepts', 'cluster_notes'];
 
 describe('v0.41 T9 R-GATE: ALL_PHASES + PHASE_SCOPE contract', () => {
   test('ALL_PHASES contains extract_atoms', () => {
@@ -66,6 +66,22 @@ describe('v0.41 T9 R-GATE: ALL_PHASES + PHASE_SCOPE contract', () => {
     expect(PHASE_SCOPE.synthesize_concepts).toBe('global');
   });
 
+  // v0.42 — cluster_notes is the third pack-gated lens-pack phase.
+  test('ALL_PHASES contains cluster_notes', () => {
+    expect(ALL_PHASES).toContain('cluster_notes');
+  });
+
+  test('cluster_notes is positioned AFTER synthesize_concepts (concepts fresh)', () => {
+    const synthIdx = ALL_PHASES.indexOf('synthesize_concepts');
+    const clusterIdx = ALL_PHASES.indexOf('cluster_notes');
+    expect(synthIdx).toBeGreaterThan(-1);
+    expect(clusterIdx).toBeGreaterThan(synthIdx);
+  });
+
+  test('PHASE_SCOPE declares cluster_notes as global-scoped', () => {
+    expect(PHASE_SCOPE.cluster_notes).toBe('global');
+  });
+
   test('every ALL_PHASES entry has a PHASE_SCOPE entry (exhaustive map)', () => {
     for (const p of ALL_PHASES) {
       expect(PHASE_SCOPE[p]).toBeDefined();
@@ -93,6 +109,13 @@ describe('v0.41 T9 R-GATE: NEEDS_LOCK_PHASES contract (source-shape)', () => {
     const block = cycleTsSrc.slice(blockStart, blockEnd);
     expect(block).toContain("'synthesize_concepts'");
   });
+
+  test('cycle.ts source includes cluster_notes in NEEDS_LOCK_PHASES', () => {
+    const blockStart = cycleTsSrc.indexOf('NEEDS_LOCK_PHASES');
+    const blockEnd = cycleTsSrc.indexOf(']);', blockStart);
+    const block = cycleTsSrc.slice(blockStart, blockEnd);
+    expect(block).toContain("'cluster_notes'");
+  });
 });
 
 describe('v0.41 T9 R-GATE: orchestrator dispatch wires the pack-gate', () => {
@@ -106,6 +129,10 @@ describe('v0.41 T9 R-GATE: orchestrator dispatch wires the pack-gate', () => {
 
   test('cycle.ts dispatch for synthesize_concepts calls packDeclaresPhase', () => {
     expect(cycleTsSrc).toContain("packDeclaresPhase(engine, 'synthesize_concepts')");
+  });
+
+  test('cycle.ts dispatch for cluster_notes calls packDeclaresPhase', () => {
+    expect(cycleTsSrc).toContain("packDeclaresPhase(engine, 'cluster_notes')");
   });
 
   test('packDeclaresPhase helper function exists in cycle.ts', () => {
@@ -140,14 +167,14 @@ describe('v0.41 T9 R-GATE: pre-existing 17 core phases always run', () => {
   // must still see all 17 pre-existing phases run as before. The static
   // assertion: only the 2 new lens-pack phases reference packDeclaresPhase
   // in the dispatch.
-  test('only extract_atoms + synthesize_concepts dispatch sites reference packDeclaresPhase', () => {
+  test('only extract_atoms + synthesize_concepts + cluster_notes dispatch sites reference packDeclaresPhase', () => {
     const matches = cycleTsSrc.match(/packDeclaresPhase\(engine, '[^']+'\)/g) ?? [];
     const phaseNames = matches.map((m) => {
       const inner = /packDeclaresPhase\(engine, '([^']+)'\)/.exec(m);
       return inner ? inner[1] : '';
     });
-    // Should be EXACTLY two phases gated.
-    expect(phaseNames.sort()).toEqual(['extract_atoms', 'synthesize_concepts']);
+    // Should be EXACTLY the three lens-pack phases gated (alphabetical).
+    expect(phaseNames.sort()).toEqual(['cluster_notes', 'extract_atoms', 'synthesize_concepts']);
   });
 
   test('extract_facts dispatch does NOT consult packDeclaresPhase', () => {
@@ -178,9 +205,10 @@ describe('v0.41 T9 R-GATE: dispatch result envelope', () => {
   });
 
   test('synthesize_concepts not_in_active_pack uses the same marker (semantic consistency)', () => {
-    // Both phases should use identical reason marker — doctor can match
-    // a single string across both pack-gated skip events.
+    // All pack-gated phases should use the identical reason marker — doctor can
+    // match a single string across every pack-gated skip event. v0.42:
+    // cluster_notes is the third, so three occurrences.
     const occurrences = (cycleTsSrc.match(/reason: 'not_in_active_pack'/g) ?? []).length;
-    expect(occurrences).toBe(2);
+    expect(occurrences).toBe(3);
   });
 });

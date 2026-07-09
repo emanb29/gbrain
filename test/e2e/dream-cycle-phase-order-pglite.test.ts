@@ -122,6 +122,7 @@ const EXPECTED_PHASES: CyclePhase[] = [
   'resolve_symbol_edges',       // v0.33.3 — within-file symbol resolution
   'patterns',
   'synthesize_concepts',         // v0.41 T9 — concept synthesis (pack-gated)
+  'cluster_notes',               // v0.42 — inbox theme clustering (global, pack-gated)
   'recompute_emotional_weight', // v0.29
   'consolidate',                // v0.31
   'propose_takes',              // v0.36.1.0 — hindsight calibration wave

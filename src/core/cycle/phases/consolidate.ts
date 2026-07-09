@@ -280,23 +280,43 @@ export async function runPhaseConsolidate(
  */
 function clusterFacts(facts: FactRow[], threshold: number): FactRow[][] {
   const sorted = [...facts].sort((a, b) => b.valid_from.getTime() - a.valid_from.getTime());
-  const clusters: FactRow[][] = [];
-  for (const f of sorted) {
-    if (!f.embedding) {
-      clusters.push([f]);
+  return greedyClusterByEmbedding(sorted, (f) => f.embedding, threshold);
+}
+
+/**
+ * Generic greedy cosine agglomeration — the reusable core extracted from
+ * `clusterFacts` (v0.42: shared with the `cluster_notes` cycle phase). Iterate
+ * `items` in the caller's order; each item joins the FIRST existing cluster
+ * whose HEAD (first member) is within `threshold` cosine, otherwise it opens a
+ * new cluster. Items with a null embedding form their own singleton cluster.
+ *
+ * Order-dependent by design (greedy) — callers pre-sort for a deterministic
+ * grouping. Same embedding SPACE only: `cosineSimilarity` requires equal
+ * dimensionality, so callers must partition by embedding model before calling.
+ */
+export function greedyClusterByEmbedding<T>(
+  items: readonly T[],
+  getEmbedding: (item: T) => Float32Array | null,
+  threshold: number,
+): T[][] {
+  const clusters: T[][] = [];
+  for (const item of items) {
+    const emb = getEmbedding(item);
+    if (!emb) {
+      clusters.push([item]);
       continue;
     }
     let placed = false;
     for (const c of clusters) {
-      const head = c[0];
-      if (!head.embedding) continue;
-      if (cosineSimilarity(f.embedding, head.embedding) >= threshold) {
-        c.push(f);
+      const head = getEmbedding(c[0]);
+      if (!head) continue;
+      if (cosineSimilarity(emb, head) >= threshold) {
+        c.push(item);
         placed = true;
         break;
       }
     }
-    if (!placed) clusters.push([f]);
+    if (!placed) clusters.push([item]);
   }
   return clusters;
 }

@@ -79,6 +79,12 @@ export type CyclePhase =
   //    concept pages via dedup → tier → Sonnet T1/T2 voice-gated narratives.
   //    Same pack-gate model.
   | 'extract_atoms' | 'synthesize_concepts'
+  // v0.42 — cluster_notes: global, pack-gated theme clustering of `inbox/`
+  // notes into labeled `concepts/` pages. Greedy cosine agglomeration over
+  // mean-pooled page embeddings (reuses consolidate's greedyClusterByEmbedding);
+  // deterministic corpus-hash skip gate + per-cluster member-hash LLM gate;
+  // dry-run by default. Mirrors the synthesize_concepts pack-gate model.
+  | 'cluster_notes'
   // v0.41.11.0 — opt-in (default OFF) bulk fact extraction for long-form
   // conversation pages. The phase wrapper does its own multi-source
   // iteration directly (PHASE_SCOPE='source' here is taxonomy only;
@@ -128,6 +134,11 @@ export const ALL_PHASES: CyclePhase[] = [
   // so the cluster pass sees fresh cross-session themes. Same pack-gate
   // model as extract_atoms.
   'synthesize_concepts',
+  // v0.42 — cluster_notes (global, pack-gated). Runs right after
+  // synthesize_concepts and BEFORE embed so newly-written concepts/ pages get
+  // chunked + embedded the same cycle. Clusters inbox/ notes by theme and
+  // writes labeled concepts/ pages for changed clusters only.
+  'cluster_notes',
   // v0.29 — runs AFTER extract + synthesize so it sees the union of
   // sync-touched + synthesize-written pages with fresh tag + take state.
   'recompute_emotional_weight',
@@ -230,6 +241,9 @@ export const PHASE_SCOPE: Record<CyclePhase, PhaseScope> = {
   // global because concept clusters cross sources by nature.
   extract_atoms: 'source',
   synthesize_concepts: 'global',
+  // v0.42 — cluster_notes aggregates inbox notes across the whole brain into
+  // concept pages, so it must serialize brain-wide like synthesize_concepts.
+  cluster_notes: 'global',
   // v0.41.11.0 — declared 'source' for taxonomy alignment with
   // extract_facts (per-source semantics). PHASE_SCOPE has no runtime
   // fanout enforcement today (per the comment above); the phase
@@ -294,6 +308,9 @@ const NEEDS_LOCK_PHASES: ReadonlySet<CyclePhase> = new Set([
   // mutate DB state and need the lock.
   'extract_atoms',
   'synthesize_concepts',
+  // v0.42 — cluster_notes upserts concept pages + relates_to links (live mode);
+  // coordinate via the cycle lock like the other writers.
+  'cluster_notes',
   // v0.41.11.0 — inserts facts + writes terminal audit rows; needs lock.
   'conversation_facts_backfill',
   // v0.41.39 (#1700) — writes pages via put_page (per-page advisory-locked
@@ -1921,6 +1938,47 @@ export async function runCycle(
           // v0.41.19.0 (T3): closure refreshes cycle lock + fires outer hook.
           yieldDuringPhase: buildYieldDuringPhase(lock, opts.yieldDuringPhase),
           // v0.41.19.0 (T4): pass same reporter (not a child).
+          progress,
+        }));
+        result.duration_ms = duration_ms;
+        phaseResults.push(result);
+        progress.finish();
+      }
+      await safeYield(opts.yieldBetweenPhases);
+    }
+
+    // ── v0.42: cluster_notes (global, pack-gated) ────────────────
+    // Same pack-gate model as synthesize_concepts. Clusters `inbox/` notes by
+    // theme and upserts labeled `concepts/` pages for changed clusters only.
+    // Dry-run by default (cycle.cluster_notes.dry_run). Cheap deterministic
+    // corpus-hash skip gate runs first, so a no-change tick returns 'skipped'
+    // in ~1 query.
+    if (phases.includes('cluster_notes')) {
+      checkAborted(opts.signal);
+      if (!engine) {
+        phaseResults.push({
+          phase: 'cluster_notes',
+          status: 'skipped',
+          duration_ms: 0,
+          summary: 'no database connected',
+          details: { reason: 'no_database' },
+        });
+      } else if (!(await packDeclaresPhase(engine, 'cluster_notes'))) {
+        phaseResults.push({
+          phase: 'cluster_notes',
+          status: 'skipped',
+          duration_ms: 0,
+          summary: 'cluster_notes: active pack does not declare this phase',
+          details: { reason: 'not_in_active_pack', pack_gated: true },
+        });
+      } else {
+        progress.start('cycle.cluster_notes');
+        const { runPhaseClusterNotes } = await import('./cycle/cluster-notes.ts');
+        const { result, duration_ms } = await timePhase(() => runPhaseClusterNotes(engine, {
+          dryRun,
+          // Closure refreshes the cycle lock + fires the outer hook.
+          yieldDuringPhase: buildYieldDuringPhase(lock, opts.yieldDuringPhase),
+          // Same reporter (not a child) — cycle.ts owns start/finish.
           progress,
         }));
         result.duration_ms = duration_ms;

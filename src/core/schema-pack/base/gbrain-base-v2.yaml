@@ -41,6 +41,18 @@ migration_from:
   pack: gbrain-base
   version: "1.x"
 
+# Pack-flavored cycle phases (additive to the 17 core phases; never subtractive).
+# extract_atoms mints single-source atoms from recent pages; synthesize_concepts
+# promotes groups of ≥T3 atoms sharing a concept into concept pages. Both run each
+# dream tick via chat_model (featherless:deepseek). base-v2 already declares the
+# `atom` and `concept` page types these phases write to. cluster_notes clusters
+# inbox/ notes by embedding similarity and writes labeled concepts/ pages for
+# changed clusters only (dry-run by default; see cycle.cluster_notes.* config).
+phases:
+  - extract_atoms
+  - synthesize_concepts
+  - cluster_notes
+
 page_types:
   - name: person
     primitive: entity
