@@ -41,3 +41,14 @@ test/fixtures/pglite-snapshot.version
 
 # Private brain reports — never check these in (per CLAUDE.md privacy rule)
 reports/network-intelligence/
+
+# Real-inbox clustering fixture + the domain gate that reads it. Both carry
+# live brain content (note slugs, titles, body snippets) and fall under the
+# CLAUDE.md privacy rule, which covers comments in checked-in code. This repo's
+# origin is a fork of a public upstream, so a push would publish them. Keep
+# local-only; scrub to generic placeholders before ever un-ignoring.
+test/fixtures/cluster-notes-corpus.json
+test/cluster-notes-domain.test.ts
+
+# Serena tool config — local editor state, regenerated on project activation
+.serena/
