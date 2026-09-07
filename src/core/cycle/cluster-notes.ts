@@ -14,9 +14,10 @@
  *      reads as changed and forces a real write pass. Unchanged -> 'skipped'.
  *   2. Debounce: skip if the newest inbox-note edit is within debounce_min
  *      minutes — lets a capture burst settle before clustering once.
- *   3. Cluster: mean-pool page-level chunk embeddings (pgvector), greedy
- *      cosine agglomeration reusing consolidate.ts's `greedyClusterByEmbedding`
- *      at `threshold` (themes, looser than dedup). Singletons stay unclustered.
+ *   3. Cluster: mean-pool page-level chunk embeddings (pgvector), greedy cosine
+ *      agglomeration against each cluster's running CENTROID at `threshold`
+ *      (themes, looser than dedup), with a `diameter_floor` guard bounding
+ *      cluster spread. See `clusterByCentroid`. Singletons stay unclustered.
  *   4. Per-cluster member-hash gate: md5 of each cluster's sorted member
  *      content_hashes keys a persisted label cache (`cluster_hashes`). The LLM
  *      is called ONLY for member-hashes not already in the cache — cost scales
@@ -36,7 +37,8 @@
  * Config keys (defaults explicit; convention mirrors `cycle.enrich_thin.*`):
  *   cycle.cluster_notes.dry_run       (true)   compute + report only; no page/link writes
  *   cycle.cluster_notes.debounce_min  (20)     skip if inbox edited within this many minutes
- *   cycle.cluster_notes.threshold     (0.78)   cosine threshold for theme clustering
+ *   cycle.cluster_notes.threshold      (0.76)  cosine-to-centroid threshold to join a theme
+ *   cycle.cluster_notes.diameter_floor (0.70)  candidate must be within this of EVERY member
  *
  * Runtime state keys (persisted by the phase, not user config):
  *   cycle.cluster_notes.corpus_hash     "<md5>:<dry|live>" deterministic skip gate
@@ -54,13 +56,21 @@ import type { PhaseResult } from "../cycle.ts";
 import type { ProgressReporter } from "../progress.ts";
 import { chat as gatewayChat, isAvailable } from "../ai/gateway.ts";
 import { tryParseEmbedding } from "../utils.ts";
-import { greedyClusterByEmbedding } from "./phases/consolidate.ts";
+import { cosineSimilarity } from "../facts/classify.ts";
 
 const CFG_PREFIX = "cycle.cluster_notes";
 
 export const DEFAULT_CLUSTER_NOTES_DRY_RUN = true;
 export const DEFAULT_CLUSTER_NOTES_DEBOUNCE_MIN = 20;
-export const DEFAULT_CLUSTER_NOTES_THRESHOLD = 0.78;
+export const DEFAULT_CLUSTER_NOTES_THRESHOLD = 0.76;
+
+/**
+ * Diameter guard for clusterByCentroid: a candidate must be within this cosine
+ * of EVERY existing member. Bounds cluster diameter and breaks the centroid
+ * chaining feedback loop. All-pairs baseline on a real 107-note inbox was mean
+ * 0.638 / p99 0.737, so 0.70 constrains without being noise.
+ */
+export const DEFAULT_CLUSTER_NOTES_DIAMETER_FLOOR = 0.70;
 
 /**
  * Jaccard threshold for reconciling a CHANGED cluster to a PRIOR cluster's page
@@ -88,14 +98,16 @@ export interface ClusterNotesResolvedConfig {
   dryRun: boolean;
   debounceMin: number;
   threshold: number;
+  diameterFloor: number;
 }
 
 async function loadCfg(engine: BrainEngine): Promise<ClusterNotesResolvedConfig> {
   const get = (k: string) => engine.getConfig(`${CFG_PREFIX}.${k}`);
-  const [dryRunRaw, debounceRaw, thresholdRaw] = await Promise.all([
+  const [dryRunRaw, debounceRaw, thresholdRaw, floorRaw] = await Promise.all([
     get("dry_run"),
     get("debounce_min"),
     get("threshold"),
+    get("diameter_floor"),
   ]);
 
   const dryRun = (() => {
@@ -119,6 +131,7 @@ async function loadCfg(engine: BrainEngine): Promise<ClusterNotesResolvedConfig>
     dryRun,
     debounceMin: parseIntOrDefault(debounceRaw, DEFAULT_CLUSTER_NOTES_DEBOUNCE_MIN),
     threshold: parseFloatOrDefault(thresholdRaw, DEFAULT_CLUSTER_NOTES_THRESHOLD),
+    diameterFloor: parseFloatOrDefault(floorRaw, DEFAULT_CLUSTER_NOTES_DIAMETER_FLOOR),
   };
 }
 
@@ -307,7 +320,7 @@ export async function runPhaseClusterNotes(
   const clusters: NoteVec[][] = [];
   for (const group of byModel.values()) {
     const sorted = [...group].sort((a, b) => a.slug.localeCompare(b.slug));
-    for (const c of greedyClusterByEmbedding(sorted, (nv) => nv.vector, cfg.threshold)) {
+    for (const c of clusterByCentroid(sorted, (nv) => nv.vector, cfg.threshold, cfg.diameterFloor)) {
       if (c.length >= 2) clusters.push(c); // singletons left unclustered (contract 3)
     }
   }
@@ -706,6 +719,88 @@ function slugify(s: string): string {
     .slice(0, 60);
 }
 
+/**
+ * Greedy clustering by cosine to the running CENTROID, with a diameter guard.
+ *
+ * Why not `greedyClusterByEmbedding` (which this replaces here, and which
+ * `clusterFacts` still uses — do not "unify" them): that helper compares each
+ * candidate to `c[0]`, the cluster's chronologically-first note. That anchor is
+ * arbitrary, and it silently rejects notes that plainly belong. Measured on a
+ * real 107-note inbox: four notes scored >= 0.78 against a cluster CENTROID yet
+ * sat outside the cluster, among them "Designing slot machine payoffs by
+ * combining pre-chunked portions of the final reels" (0.764 to head, 0.797 to
+ * centroid) against a slot-mechanics cluster. Head admitted 0/4; complete-link
+ * (min over members) admitted 0/4; single-link (max over members) 1/4; centroid
+ * 4/4.
+ *
+ * Why the diameter guard: for unit vectors,
+ *     cos(x, centroid) = avg_i cos(x, m_i) / ||mean(m_i)||
+ * i.e. centroid similarity is average-link divided by cluster TIGHTNESS. As a
+ * cluster spreads, the denominator shrinks, so every candidate scores higher,
+ * so more are admitted, so it spreads further — a positive feedback loop
+ * (classic chaining). The guard breaks it: a candidate is refused unless it is
+ * within `diameterFloor` of EVERY existing member, which inductively bounds the
+ * cluster's diameter. Baseline all-pairs cosine on that corpus was mean 0.638 /
+ * p99 0.737, so a 0.70 floor is a real constraint, not noise.
+ *
+ * Also argmax, not first-match: `greedyClusterByEmbedding` `break`s on the first
+ * cluster over threshold, so a note 0.79-similar to an older cluster and
+ * 0.95-similar to a newer one joins the OLDER one purely by age. Here the best
+ * scoring admissible cluster wins.
+ *
+ * Deterministic: `items` must arrive in a stable order (callers sort by slug).
+ * Still a hard partition — a note joins at most one cluster.
+ */
+export function clusterByCentroid<T>(
+  items: readonly T[],
+  getEmbedding: (item: T) => Float32Array | null,
+  theta: number,
+  diameterFloor: number,
+): T[][] {
+  interface Cell { members: T[]; vecs: Float32Array[]; sum: Float64Array; centroid: Float32Array }
+  const cells: Cell[] = [];
+
+  const normalized = (sum: Float64Array): Float32Array => {
+    let n = 0;
+    for (let i = 0; i < sum.length; i++) n += sum[i] * sum[i];
+    n = Math.sqrt(n) || 1;
+    const out = new Float32Array(sum.length);
+    for (let i = 0; i < sum.length; i++) out[i] = sum[i] / n;
+    return out;
+  };
+
+  for (const item of items) {
+    const emb = getEmbedding(item);
+    if (!emb) {
+      continue; // unembedded notes cluster with nothing
+    }
+    let best: Cell | null = null;
+    let bestScore = -Infinity;
+    for (const cell of cells) {
+      const score = cosineSimilarity(emb, cell.centroid);
+      if (score < theta) continue;
+      // Diameter guard: must be within the floor of EVERY current member.
+      let ok = true;
+      for (const v of cell.vecs) {
+        if (cosineSimilarity(emb, v) < diameterFloor) { ok = false; break; }
+      }
+      if (!ok) continue;
+      if (score > bestScore) { best = cell; bestScore = score; }
+    }
+    if (best) {
+      best.members.push(item);
+      best.vecs.push(emb);
+      for (let i = 0; i < emb.length; i++) best.sum[i] += emb[i];
+      best.centroid = normalized(best.sum);
+    } else {
+      const sum = new Float64Array(emb.length);
+      for (let i = 0; i < emb.length; i++) sum[i] = emb[i];
+      cells.push({ members: [item], vecs: [emb], sum, centroid: normalized(sum) });
+    }
+  }
+  return cells.map((c) => c.members);
+}
+
 /** Jaccard similarity of two slug sets: |A ∩ B| / |A ∪ B|. Empty ∪ empty → 0. */
 function jaccard(a: Set<string>, b: Set<string>): number {
   if (a.size === 0 && b.size === 0) return 0;
@@ -836,4 +931,4 @@ function md5(s: string): string {
   return createHash("md5").update(s).digest("hex");
 }
 
-export const __internal = { CFG_PREFIX, loadCfg, parseLabelReply, slugify };
+export const __internal = { CFG_PREFIX, loadCfg, parseLabelReply, slugify, labelCluster };

@@ -81,7 +81,9 @@ export type CyclePhase =
   | 'extract_atoms' | 'synthesize_concepts'
   // v0.42 — cluster_notes: global, pack-gated theme clustering of `inbox/`
   // notes into labeled `concepts/` pages. Greedy cosine agglomeration over
-  // mean-pooled page embeddings (reuses consolidate's greedyClusterByEmbedding);
+  // mean-pooled page embeddings, against each cluster's running centroid with a
+  // diameter guard (`clusterByCentroid`; consolidate's head-anchored
+  // greedyClusterByEmbedding stays with clusterFacts);
   // deterministic corpus-hash skip gate + per-cluster member-hash LLM gate;
   // dry-run by default. Mirrors the synthesize_concepts pack-gate model.
   | 'cluster_notes'

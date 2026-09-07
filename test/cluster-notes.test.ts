@@ -147,3 +147,64 @@ describe("cluster_notes — member-hash LLM gate (point 4) + dry-run (point 6)",
     expect(rig.config.get("cycle.cluster_notes.corpus_hash")).toBe("HASH:dry");
   });
 });
+
+// ─── clusterByCentroid: centroid admission, diameter guard, argmax ────
+//
+// Vectors are built in 3-D so the geometry is exact and checkable by hand.
+// A, B sit symmetrically about the x-axis with cos(A,B) = 0.78, so their
+// normalized centroid is exactly (1,0,0). C is placed on the x/z plane with
+// cos(C,A) = cos(C,B) = 0.74 -- BELOW threshold against either member (and so
+// below it against the head), but cos(C, centroid) = 0.7844, ABOVE it. This is
+// the real-corpus situation in miniature: "Designing slot machine payoffs..."
+// scored 0.764 to the head and 0.797 to the centroid of the slot cluster.
+
+import { clusterByCentroid } from "../src/core/cycle/cluster-notes.ts";
+
+const v3 = (x: number, y: number, z: number) => new Float32Array([x, y, z]);
+const A_X = Math.sqrt(0.89); // 0.943398
+const A_Y = Math.sqrt(0.11); // 0.331662
+const A = v3(A_X, A_Y, 0);
+const B = v3(A_X, -A_Y, 0); // cos(A,B) = 0.89 - 0.11 = 0.78
+const C_X = 0.74 / A_X; // 0.784388 -> cos(C,A) = cos(C,B) = 0.74
+const C = v3(C_X, 0, Math.sqrt(1 - C_X * C_X));
+
+describe("clusterByCentroid", () => {
+  test("admits a note the head anchor would reject (cos to members 0.74, to centroid 0.784)", () => {
+    const out = clusterByCentroid([A, B, C], (v) => v, 0.78, 0.70);
+    expect(out).toHaveLength(1);
+    expect(out[0]).toHaveLength(3);
+    // Sanity: C really is below threshold against BOTH members, so head-anchored
+    // or complete-link clustering could not have admitted it.
+    const cos = (p: Float32Array, q: Float32Array) => p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    expect(cos(C, A)).toBeCloseTo(0.74, 3);
+    expect(cos(C, B)).toBeCloseTo(0.74, 3);
+  });
+
+  test("diameter guard refuses a candidate too far from an existing member", () => {
+    // Identical geometry and threshold; ONLY the floor changes. It must sit
+    // above C's 0.74 to the members but at/below A-B's own 0.78, or it would
+    // break {A,B} apart too and prove nothing about C.
+    const out = clusterByCentroid([A, B, C], (v) => v, 0.78, 0.76);
+    expect(out).toHaveLength(2);
+    expect(out[0]).toEqual([A, B]); // still one cluster: cos(A,B) = 0.78 >= 0.76
+    expect(out[1]).toEqual([C]); // C rejected: 0.74 < 0.76, despite centroid 0.784
+  });
+
+  test("argmax, not first-match: joins the most similar cluster, not the oldest", () => {
+    const rad = (d: number) => (d * Math.PI) / 180;
+    const at = (deg: number) => v3(Math.cos(rad(deg)), Math.sin(rad(deg)), 0);
+    const p0 = at(0); // cluster 1 head
+    const p50 = at(50); // cos(p0,p50) = 0.643 -> its own cluster
+    const p30 = at(30); // cos to p0 = 0.866; cos to p50 = 0.940 -> belongs with p50
+    const out = clusterByCentroid([p0, p50, p30], (v) => v, 0.78, 0.70);
+    expect(out).toHaveLength(2);
+    expect(out[0]).toEqual([p0]); // NOT [p0, p30] -- first-match would have done that
+    expect(out[1]).toEqual([p50, p30]);
+  });
+
+  test("unembedded items are dropped, never clustered", () => {
+    const out = clusterByCentroid([A, B, C], (v) => (v === C ? null : v), 0.78, 0.70);
+    expect(out).toHaveLength(1);
+    expect(out[0]).toEqual([A, B]);
+  });
+});
