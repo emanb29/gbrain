@@ -19,18 +19,18 @@ need to understand both of them, or queries misroute silently.
 A **brain** is one database — PGLite file, self-hosted Postgres, or Supabase.
 Each brain has:
 - Its own `pages` table, `chunks` table, `embeddings`, etc.
-- Its own OAuth surface if served over HTTP MCP (v0.19+, PR 2).
+- Its own OAuth surface if served over HTTP MCP.
 - Its own separate lifecycle, backup, access control.
 
 Brains are enumerated by:
 - **host** — your default brain, configured in `~/.gbrain/config.json`.
 - **mounts** — additional brains registered in `~/.gbrain/mounts.json` via
-  `gbrain mounts add <id>` (v0.19+).
+  `gbrain mounts add <id>`.
 
 Routing: `--brain <id>`, `GBRAIN_BRAIN_ID`, `.gbrain-mount` dotfile, or
 longest-path match against registered mount paths. Falls back to `host`.
 
-### Sources (the repo axis, v0.18.0+)
+### Sources (the repo axis)
 
 A **source** is a named content repo *inside* one brain. Every `pages` row
 carries a `source_id`. Slugs are unique per source, not globally.
@@ -142,7 +142,7 @@ Use this topology when:
 
 You're senior enough to sit across multiple teams. You maintain your personal
 brain (with N sources inside) AND mount several work team brains. Each team
-brain is itself a multi-source brain in the v0.18.0 sense — organized
+brain is itself a multi-source brain — organized
 internally however the team owner chose.
 
 ```
@@ -181,7 +181,7 @@ Use this topology when:
 - You need latent-space federation (agent decides when to query across
   brains), not SQL federation.
 
-Cross-brain queries are **not deterministic** in v0.19. The agent sees the
+Cross-brain queries are **not deterministic**. The agent sees the
 brain list and re-queries as needed. That's the feature — it keeps debugging
 sane and access control clean.
 
@@ -201,6 +201,13 @@ WHICH BRAIN (DB)?                    WHICH SOURCE (repo in DB)?
 
 Both axes follow the same layered pattern on purpose. If you know one, you
 know the other.
+
+One addition on the source axis for remote (MCP/OAuth) callers: a client
+registered with federated reads carries `ctx.auth.allowedSources` — an
+ARRAY of readable sources that takes precedence over the scalar
+`ctx.sourceId` on every read path (`sourceScopeOpts(ctx)` in the
+operations layer). Local CLI callers never set it; the scalar chain above
+is the whole story for them.
 
 ---
 
@@ -234,9 +241,64 @@ know the other.
   source. The flags are for when you want to query across the boundary
   deliberately.
 
+## Entity identity across sources
+
+**The identity key for a page is `(source_id, slug)`.** Slugs are only
+unique per source, so `people/alice` in your `wiki` source and
+`people/alice-chen` in a mounted team source are, by default, two unrelated
+pages — even when they describe the same person. Nothing merges them
+automatically.
+
+When they ARE the same entity, say so explicitly with the manual-only
+identity ops (no auto-matching, no name-similarity heuristics):
+
+```
+gbrain entity-identity-link   --entity-id alice-chen --slug people/alice --source-id wiki
+gbrain entity-identity-link   --entity-id alice-chen --slug people/alice-chen --source-id team-brain --canonical
+gbrain entity-identity-list   --entity-id alice-chen
+gbrain entity-identity-unlink --entity-id alice-chen --slug people/alice --source-id wiki
+```
+
+Members live in the `entity_identities` table (one identity per page;
+re-linking moves the page; at most one canonical member per group). The
+write ops are local-only. Retrieval-side union — `get_links` /
+`get_backlinks` merging edges from a page's identity co-members — is gated
+by the `entity_identity.union` config key (default off) and never widens a
+federated caller's source grant.
+
+## What confines remote callers (and what does not)
+
+When a brain is served to remote agents (HTTP MCP, stdio MCP treated as
+remote), these are the enforcement surfaces — everything on this list is
+fail-closed and tested:
+
+- **Source isolation** — every read resolves through the source-scope ladder
+  (federated grant array > scalar source floor > nothing). A caller without a
+  grant for a source cannot read its pages, chunks, or edges.
+- **Facts visibility** — facts carry `private`/`world` visibility; remote
+  callers see `world` only.
+- **Takes holders** — per-token allow-lists (`gbrain auth permissions <token>
+  set-takes-holders ...`) scope which held takes a remote caller sees.
+- **Write-side slug fences** — a client bound to slug prefixes can only write
+  under them, and only a small fenced allow-list of write operations
+  (`put_page`, `add_link`, `add_timeline_entry`, …) is available to
+  slug-bound clients; every other non-read operation is refused (fail-closed:
+  a write op added later is denied until it is fenced and allow-listed).
+
+Backlink-count ranking applies the caller's read policy to the result page,
+each contributing referrer, and any independent edge-origin page before
+counting. Graph enrichment uses the same source and page-visibility policy.
+
+**Page-level `visibility: private` is enforced for remote callers by default.**
+The exact frontmatter value `private` hides that concrete page row;
+`visibility: local`, absent visibility, and other values do not. Trusted local
+CLI callers retain access. Operator settings can opt out of private-page
+filtering, so source grants remain an independent boundary: keep content in an
+ungranted source when remote callers must have no access to that source.
+
 ## Further reading
 
-- v0.18.0 CHANGELOG — introduced `sources` primitive.
-- v0.19.0 CHANGELOG (TBD after PR 0+1+2 ship) — introduces `mounts`.
-- `docs/mounts/publishing-a-team-brain.md` (PR 2) — how to be the brain
-  publisher, not just the subscriber.
+- [`topologies.md`](./topologies.md) — where the DB lives (operator recipes
+  for each deployment shape).
+- `skills/conventions/brain-routing.md` — the agent-facing decision table.
+- `CHANGELOG.md` — release history for the `sources` and `mounts` primitives.

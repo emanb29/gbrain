@@ -214,6 +214,14 @@ export interface PageInput {
   compiled_truth: string;
   timeline?: string;
   frontmatter?: Record<string, unknown>;
+  /**
+   * #3694: page tags for content-hash parity with the importer. The importer
+   * (parseMarkdown) hoists `tags` out of frontmatter; putPage callers usually
+   * leave them inside `frontmatter.tags`. `contentHash` accepts either
+   * (`page.tags ?? frontmatter.tags`, sorted) so both spellings hash the same.
+   * Optional — omitting it keeps existing callers source-compatible.
+   */
+  tags?: string[];
   content_hash?: string;
   /**
    * v0.19.0: distinguishes markdown vs code pages at the DB level. Defaults
@@ -294,6 +302,15 @@ export interface PageFilters {
   /** ISO date string (YYYY-MM-DD or full ISO timestamp). Filter to pages updated_at > value. */
   updated_after?: string;
   /**
+   * v0.45.7 — keyset cursor for deterministic pagination through pages sharing
+   * one `updated_at`. `WHERE p.updated_at > ts OR (p.updated_at = ts AND
+   * p.slug > slug)`. Supersedes `updated_after` when set; pair with
+   * `sort: 'updated_asc'` (total order). Used by the `delta` verb's session
+   * cursor so a >limit same-timestamp cluster pages cleanly instead of
+   * livelocking. `slug` empty ⇒ start of the `ts` bucket.
+   */
+  updatedAfterKeyset?: { updatedAt: string; slug: string };
+  /**
    * Prefix-match filter on slug. Implemented as `WHERE slug LIKE prefix || '%'`
    * in both engines so it uses the (source_id, slug) UNIQUE constraint's btree
    * index for efficient range scans on large brains. Used by storage-tiering
@@ -330,10 +347,35 @@ export interface PageFilters {
    * pre-v0.34 unscoped behavior is preserved for local CLI callers.
    */
   sourceIds?: string[];
+  /** Inclusive bounds on semantic page time. NULL effective dates do not match. */
+  effective_after?: string;
+  effective_before?: string;
+  /**
+   * #4352 remediation — hide pages whose frontmatter carries
+   * `visibility: private` (absent visibility defaults to 'world'). Set by
+   * list_pages for untrusted callers via resolveExcludePrivatePages; trusted
+   * local listing is unchanged. Predicate matches privatePagesFilterFragment
+   * (search/private-visibility.ts) in BOTH engines.
+   */
+  excludePrivate?: boolean;
 }
 
 /** v0.26.5 — opts for getPage / softDeletePage / restorePage. */
-export interface GetPageOpts {
+export interface PageReadScope {
+  sourceId?: string;
+  sourceIds?: string[];
+  /** Resolved by the trusted operation layer, never from MCP parameters. */
+  excludePrivate?: boolean;
+  /** Untrusted chunk reads require a verified protected-body index, even with visibility opt-outs. */
+  requireSafeChunks?: boolean;
+}
+
+export interface PageReadPolicy extends PageReadScope {
+  /** Undefined is unrestricted; an empty list permits no holders. */
+  takesHoldersAllowList?: string[];
+}
+
+export interface GetPageOpts extends PageReadScope {
   /** Filter to a specific source. When omitted, getPage returns the first slug match across sources (pre-existing semantics). */
   sourceId?: string;
   /**
@@ -349,7 +391,12 @@ export interface GetPageOpts {
 /** v0.29: literal ORDER BY fragments for the PageFilters.sort enum. Whitelisted. */
 export const PAGE_SORT_SQL: Record<NonNullable<PageFilters['sort']>, string> = {
   updated_desc: 'p.updated_at DESC',
-  updated_asc:  'p.updated_at ASC',
+  // v0.45.7: slug tiebreaker makes updated_asc a TOTAL order, so keyset
+  // pagination (updatedAfterKeyset) can page deterministically through a
+  // cluster of pages sharing one updated_at (bulk syncs stamp identical
+  // now() across a transaction). Without the tiebreaker, rows at the same
+  // timestamp order arbitrarily and a >limit tie cluster is unpageable.
+  updated_asc:  'p.updated_at ASC, p.slug ASC',
   created_desc: 'p.created_at DESC',
   slug:         'p.slug ASC',
 };
@@ -413,7 +460,11 @@ export interface DomainBankRow {
   representative_chunk_id: number | null;
 }
 
-export interface SalienceOpts {
+export interface SalienceOpts extends PageReadPolicy {
+  /** Scalar source scope. Ignored when `sourceIds` is set (array wins). */
+  sourceId?: string;
+  /** Federated source scope — the op layer passes `ctx.auth.allowedSources`. */
+  sourceIds?: string[];
   /** Window in days. Default 14. */
   days?: number;
   /** Max rows to return (clamped at 100). Default 20. */
@@ -454,10 +505,10 @@ export interface SalienceResult {
  *
  * Why a dedicated engine method instead of composing `listPages` +
  * `getBacklinkCounts` in memory:
- *   - `getBacklinkCounts` groups by bare `slug`, so the same slug in two
- *     sources collapses/contaminates the count. This query counts inbound
- *     links per page row (`to_page_id = p.id`), which is source-correct by
- *     construction.
+ *   - `getBacklinkCounts` is page-id-keyed (source-correct since #4380),
+ *     but composing it with `listPages` in memory still costs a second
+ *     round-trip. This query counts inbound links per page row
+ *     (`to_page_id = p.id`) inside the one source-scoped query.
  *   - `listPages` returns full `Page` rows (bodies). 500 stub bodies per
  *     type per source is not a memory guarantee. This projection carries
  *     only `body_len`, never the body.
@@ -513,12 +564,18 @@ export const ENRICH_ORDER_SQL: Record<EnrichCandidatesOpts['order'], string> = {
  * the number of distinct pages touched on `since`. A cohort is anomalous when its
  * current count exceeds `mean + sigma * stddev`. Year cohort deferred to v0.30.
  */
-export interface AnomaliesOpts {
+export interface AnomaliesOpts extends PageReadScope {
+  /** Scalar source scope. Ignored when `sourceIds` is set (array wins). */
+  sourceId?: string;
+  /** Federated source scope — the op layer passes `ctx.auth.allowedSources`. */
+  sourceIds?: string[];
   /** ISO date (YYYY-MM-DD). Default = today (UTC). */
   since?: string;
   /** Days of history for the baseline. Default 30. */
   lookback_days?: number;
-  /** Sigma threshold. Default 3.0. */
+  /** Sigma threshold. Default 3.0. Scope note: the source scope above is
+   *  applied to BOTH the baseline and today windows so the anomaly math
+   *  stays consistent. */
   sigma?: number;
 }
 
@@ -581,6 +638,20 @@ export interface Chunk {
   parent_symbol_path?: string[] | null;
   doc_comment?: string | null;
   symbol_name_qualified?: string | null;
+  /**
+   * v0.27.1 multimodal. Read side of ChunkInput.modality — must round-trip
+   * through getChunks → embed-stale merge → upsertChunks or image rows get
+   * reset to 'text' (EXCLUDED.modality on the upsert) and vanish from the
+   * image search arm.
+   */
+  modality?: 'text' | 'image';
+  /**
+   * True when the stored vector is NULL. Cheap boolean (no vector egress) so
+   * non-embedding readers can tell "vector missing" apart from `embedded_at`,
+   * which a schema rebuild leaves stale. Present only on paths that select it
+   * (getChunks).
+   */
+  embedding_is_null?: boolean;
 }
 
 /**
@@ -593,13 +664,36 @@ export interface StaleChunkRow {
   slug: string;
   chunk_index: number;
   chunk_text: string;
-  chunk_source: 'compiled_truth' | 'timeline';
+  chunk_source: 'compiled_truth' | 'timeline' | 'fenced_code';
   model: string | null;
   token_count: number | null;
   /** v0.31.12: source_id so embed --stale can thread it through getChunks/upsertChunks. */
   source_id: string;
   /** v0.33.3: page_id for cursor pagination in listStaleChunks. */
   page_id: number;
+}
+
+/**
+ * A page with non-empty `compiled_truth` and/or `timeline` (both are
+ * chunked independently by the healer) but ZERO `content_chunks` rows,
+ * returned by `listChunklessPagesWithContent`. `embed --stale` scans
+ * `content_chunks` (embedding IS NULL) — a page written directly via
+ * `putPage` that never went through the chunking step (e.g. an
+ * enrichment-generated entity stub) has no chunk row to go stale, so it is
+ * invisible to that scan forever. This is the safety-net detection: find
+ * such pages so `embed --stale` can chunk them and fold the resulting
+ * NULL-embedding chunks into the same run.
+ *
+ * Quarantined and `embed_skip` pages are excluded by the underlying query
+ * (`src/core/quarantine.ts` / `src/core/embed-skip.ts`) — both are
+ * INTENTIONALLY chunkless by design (content-quality gate), not drift.
+ */
+export interface ChunklessPageRow {
+  id: number;
+  slug: string;
+  source_id: string;
+  compiled_truth: string;
+  timeline: string;
 }
 
 /**
@@ -693,6 +787,44 @@ export interface SearchResult {
    */
   content_flag?: { reason: string; detail: string };
   /**
+   * 2026-09 fix wave (#3617 follow-up): true when this row came from the
+   * keyword/title arm's AND→OR zero-strict-recall fallback rather than a
+   * strict websearch match. Stamped by the ENGINES inside the fallback
+   * branch (both engines, keyword + title arms — parity-pinned). hybridSearch
+   * reads it at fusion time: relaxed rows only vote in RRF when EVERY vector
+   * list is empty (the fallback's designed rescue case — keyword-only /
+   * keyless / degraded paths). When the vector arm is healthy, relaxed rows
+   * are dropped pre-fusion: OR-of-common-terms matches carry noise-shaped
+   * rank evidence, and letting them vote at full RRF weight demonstrably
+   * outvotes correct semantic results (LongMemEval receipt: hybrid
+   * recall_all@5 51.3% with them voting vs vector-only 93.8%; disabling the
+   * fallback restored gold to ranks 0-2 on probed questions). Absent on
+   * strict-match rows.
+   */
+  keyword_relaxed?: boolean;
+  /**
+   * Extraction quarantine lane (issue #160): true when the result's page is
+   * an unverified auto-extracted entity stub (frontmatter
+   * `provenance: 'auto-extracted'` + `status: 'unverified'`). Such pages are
+   * excluded from the compiled-truth authority boost and the namespace
+   * source-boost — they rank as ordinary content — and this marker tells the
+   * agent the page has NOT been reviewed by the owner. Stamped pre-fusion by
+   * `stampUnverifiedExtractions` (hybrid.ts). Absent for reviewed/ordinary
+   * pages.
+   */
+  unverified?: boolean;
+  /**
+   * #4220: the page's raw `frontmatter.status` value (e.g. 'draft',
+   * 'superseded', 'restricted', 'unverified', 'verified'), surfaced so agents
+   * can weigh lifecycle state without a follow-up page fetch. Stamped
+   * pre-fusion by `stampUnverifiedExtractions` (hybrid.ts) from the same
+   * batched query that powers the quarantine lane. Absent when the page has
+   * no status frontmatter. NOTE: `unverified` stays the load-bearing
+   * quarantine flag (requires provenance='auto-extracted' too); `status`
+   * alone is informational.
+   */
+  status?: string;
+  /**
    * v0.36 (cross-modal wave): the chunk's modality discriminator from
    * content_chunks.modality. 'text' for the existing text-embedding rows,
    * 'image' for rows populated by importImageFile. Surfaced so callers /
@@ -716,6 +848,12 @@ export interface SearchResult {
    */
   effective_date?: string | null;
   effective_date_source?: string | null;
+  /** RFC 5322 Message-ID projected from allowlisted email frontmatter. */
+  message_id?: string;
+  /** Gmail thread id projected from allowlisted email frontmatter. */
+  thread_id?: string;
+  /** Exact email subject, projected only when the page has a Message-ID. */
+  source_subject?: string;
   /**
    * v0.40.4 graph signals — populated by applyGraphSignals when the
    * graph_signals mode-bundle knob is on. Surfaced in JSON envelope
@@ -746,6 +884,13 @@ export interface SearchResult {
   /** Shortest connecting slug path seed→…→result (for "how I know this"). */
   relational_path?: string[];
   /**
+   * Ranker wave — set when `pinRelationalRows` (relational-rerank-pin.ts)
+   * re-pinned this relational-arm row above the reranked text rows. Autocut
+   * preserves stamped rows and excludes them from its cliff computation (they
+   * carry low cross-encoder scores by construction). Absent otherwise.
+   */
+  relational_pinned?: boolean;
+  /**
    * v0.40.4 full attribution (D12=A) — per-stage score deltas for the
    * `gbrain search --explain` formatter. Every boost stage stamps its
    * contribution so the formatter can reconstruct the score derivation.
@@ -755,6 +900,15 @@ export interface SearchResult {
    */
   /** RRF + cosine score BEFORE any boost stage mutated it. */
   base_score?: number;
+  /**
+   * v0.46.15 — RAW query↔chunk cosine similarity from cosineReScore's
+   * hydration (the active embedding column's space). Absent on keyword-only
+   * / no-embedding paths. This is the ONLY calibrated semantic signal on the
+   * result — evidence's `high_vector_match` keys off it, never off the
+   * blended/boosted score (the #3963 class: a keyword+boost pile-up reading
+   * as a vector match).
+   */
+  cosine?: number;
   /** Multiplier applied by applyBacklinkBoost (1.0 = unchanged). */
   backlink_boost?: number;
   /** Multiplier applied by applySalienceBoost. */
@@ -790,6 +944,22 @@ export interface SearchResult {
    */
   alias_resolved_boost?: number;
   /**
+   * supersession — set when this page is the target of a `supersedes` link
+   * (a newer/canon page supersedes it). The page-level analogue of the
+   * `superseded_by`/`expired_at` temporal awareness recall.ts already applies
+   * to the facts table: the post-fusion supersession stage stamps
+   * `superseded=true`, records the superseding (canon) page's slug in
+   * `superseded_by`, and multiplies score by `supersede_penalty` (<1.0) so
+   * current canon out-scores stale material. Absent when the page is current.
+   * Consumers (`gbrain search --explain`, the contradiction probe, agent
+   * renderers) surface a SUPERSEDED flag. The flag is authoritative even in
+   * reranked modes where the cross-encoder owns the final head order.
+   */
+  superseded?: boolean;
+  superseded_by?: string;
+  /** Multiplier applied by the supersession stage (<1.0; absent = unchanged). */
+  supersede_penalty?: number;
+  /**
    * T2 (retrieval-maxpool incident) — multiplier applied by applyTitleBoost
    * (1.0 = unchanged; default ~1.25x). Fires when the normalized query is a
    * contiguous token-run inside the page title (or an exact full-title match).
@@ -807,6 +977,24 @@ export interface SearchResult {
    * decision keys off (T4).
    */
   alias_hit?: boolean;
+  /**
+   * #3783 — set when this result was surfaced by a LEXICAL arm (chunk-grain
+   * keyword FTS or the page-grain title arm). Stamped pre-fusion by
+   * markKeywordHits and OR-propagated through RRF fusion so a row that
+   * arrived via both vector and keyword arms keeps the flag regardless of
+   * which copy fusion saw first. `evidence: keyword_exact` fires ONLY on
+   * rows carrying this flag — a pure-vector row with a solid blended score
+   * is no longer mislabeled as a keyword match.
+   */
+  keyword_hit?: boolean;
+  /**
+   * #1663 — set when the structural exact-lookup tier promoted/injected this
+   * result (query was the page's slug or exact normalized title). Drives the
+   * autocut preserve predicate (tier hits carry no rerank_score) and
+   * `--explain` telemetry; evidence still reads via alias_hit /
+   * title_match_boost so the frozen EVIDENCE_ENUM is untouched.
+   */
+  exact_lookup?: 'slug' | 'title';
   /**
    * T4 — the strongest signal that surfaced this page (alias_hit >
    * exact_title_match > high_vector_match > keyword_exact > weak_semantic).
@@ -888,9 +1076,19 @@ export interface ResolvedColumn {
   embeddingModel: string;
 }
 
-export interface SearchOpts {
+export interface SearchOpts extends PageReadPolicy {
   limit?: number;
   offset?: number;
+  /**
+   * v0.46.15 — out-channel for searchVector's bounded pagination escalation
+   * (retrieval-cathedral P1: one dense page could consume the whole inner
+   * candidate pool before the per-page DISTINCT collapse, underfilling the
+   * result). Engines have no telemetry sink; the HYBRID layer passes a
+   * collector here and owns the emit. Called at most once per searchVector
+   * call, only when the escalation loop ended with the page set still
+   * underfilled at the HNSW substrate cap (ef_search hard ceiling).
+   */
+  onVectorPoolMeta?: (m: { underfilled: boolean; escalations: number; innerLimit: number }) => void;
   /**
    * v0.42 — intent-aware adaptive return-sizing. `true` enables with config/
    * default caps; an object overrides caps per-call; omitted/`false` = off
@@ -975,6 +1173,19 @@ export interface SearchOpts {
    */
   sourceIds?: string[];
   /**
+   * fix/title-retrieval-arm (D2, Reviewer F1): opt-in AND→OR keyword-recall
+   * fallback. When true, `searchKeyword` retries ONCE with OR-of-terms after
+   * the strict websearch AND query returns zero rows (strict results always
+   * win when non-empty). Default false/undefined = strict-AND only — the
+   * pre-fix contract. hybridSearch opts in for its keyword arm; precision
+   * consumers (enrichment countMentions, link-extraction resolution, eval
+   * paths) MUST NOT set this: OR-matches would inflate mention counts and
+   * relax link-candidate resolution ("John Smith" matching every John and
+   * every Smith). `searchTitles` has its own page-grain fallback and
+   * ignores this flag.
+   */
+  orFallback?: boolean;
+  /**
    * v0.27.1 / v0.36 (D11): target column for vector search. Two shapes:
    *
    * 1. String name (legacy + user-facing). Engine and hybridSearch convert
@@ -1045,6 +1256,17 @@ export interface SearchOpts {
    * upper bound on result size.
    */
   tokenBudget?: number;
+  /**
+   * #4352 — page-level `visibility: private` enforcement for untrusted
+   * callers. When true, both engines' search paths (keyword, titles,
+   * keyword-chunks, vector) add
+   * `COALESCE(p.frontmatter->>'visibility','world') <> 'private'` to the
+   * visibility clause. Callers resolve trust + the config gate via
+   * `resolveExcludePrivatePages` (search/private-visibility.ts):
+   * ctx.remote !== false → true unless the operator opted out. Omitted /
+   * false = pre-fix behavior (trusted local reads see everything).
+   */
+  excludePrivate?: boolean;
   /**
    * v0.32.x (search-lite): enable/disable the semantic query cache for this
    * call. When undefined, the cache decision falls back to global config
@@ -1125,6 +1347,16 @@ export interface SearchOpts {
    */
   relationalRetrieval?: boolean;
   relationalRetrievalDepth?: number;
+  /**
+   * Ranker wave — per-call override for `search.relational_rerank_pin`
+   * (relational-arm rows re-pinned above reranked text rows; `0` disables).
+   * Per-call wins over config wins over the mode bundle; out-of-range values
+   * (negative, > 10, fractional, NaN) are treated as unset through the ONE
+   * range contract `normalizeRelationalRerankPin` (relational-rerank-pin.ts),
+   * in BOTH the inner search and the cache resolver (knobs hash reflects it).
+   * Eval A/B gates drive it here.
+   */
+  relationalRerankPin?: number;
 }
 
 /**
@@ -1166,7 +1398,11 @@ export interface CodeEdgeResult {
 // Links
 export interface Link {
   from_slug: string;
+  /** Exact source identity of the from-page joined by from_page_id. */
+  from_source_id: string;
   to_slug: string;
+  /** Exact source identity of the to-page joined by to_page_id. */
+  to_source_id: string;
   link_type: string;
   context: string;
   /**
@@ -1184,6 +1420,8 @@ export interface Link {
    * multiple pages reference the same (from, to, type) tuple.
    */
   origin_slug?: string | null;
+  /** Exact source identity of origin_slug; null when absent or grant-redacted. */
+  origin_source_id?: string | null;
   /**
    * The frontmatter field name that created this edge (e.g. 'key_people',
    * 'investors'). Used for debug output and the `unresolved` response list.
@@ -1233,7 +1471,9 @@ export interface RelationalFanoutRow {
 }
 
 /** Options for BrainEngine.relationalFanout. */
-export interface RelationalFanoutOpts {
+export interface RelationalFanoutOpts extends PageReadPolicy {
+  /** Resolved seed identities; separate from the read grant for edge origins. */
+  seedRefs?: Array<{ source_id: string; slug: string }>;
   /** Edge types to traverse; null/empty = type-agnostic. */
   linkTypes?: string[] | null;
   /** Direction from each seed. Default 'both'. */
@@ -1268,7 +1508,7 @@ export interface TimelineInput {
   detail?: string;
 }
 
-export interface TimelineOpts {
+export interface TimelineOpts extends PageReadScope {
   limit?: number;
   after?: string;
   before?: string;
@@ -1304,7 +1544,7 @@ export interface ChronicleTimelineRow {
   kind: string | null;        // event.kind from the event page frontmatter
 }
 
-export interface ChronicleTimelineOpts {
+export interface ChronicleTimelineOpts extends PageReadScope {
   /** getTimelineForDate: expand to the ISO week (Mon–Sun) containing `date`. */
   week?: boolean;
   /** getSince: filter event projections by `event.kind`. */
@@ -1400,12 +1640,30 @@ export interface BrainStats {
   pages_by_type: Record<string, number>;
 }
 
+/**
+ * gbrain#4147: minimum entity pages before the entity-scoped coverage ratios
+ * (link_coverage / timeline_coverage) are statistically worth reporting.
+ * Behavior: 0 entities → null (0/0 used to read as a hard 0%); 1..4 → null
+ * (a one-page "100% ± 0.0%" is noise, cf. #3945); >= 5 → the real ratio.
+ */
+export const MIN_ENTITY_PAGES_FOR_COVERAGE = 5;
+
 export interface BrainHealth {
   page_count: number;
+  /**
+   * Pages inside the linkable scope (src/core/orphan-policy.ts) — the
+   * pages expected to participate in the curated link graph. Excludes
+   * archive (raw/), generated, and daily-log pages; the same scope the
+   * orphans audit uses. Denominator for the no-orphans and
+   * timeline-coverage score components.
+   */
+  linkable_page_count: number;
   embed_coverage: number;
   stale_pages: number;
   /**
-   * Islanded pages — zero inbound AND zero outbound links. A hub page
+   * Islanded pages — zero inbound AND zero outbound links, counted over
+   * LINKABLE pages only (the same scope as the `gbrain orphans` audit, so
+   * doctor cannot report two contradictory orphan numbers). A hub page
    * that has references out but no back-references is NOT an orphan under
    * this definition (it's working as intended as an index). The metric
    * aims at "pages I forgot to connect to anything", not the stricter
@@ -1426,10 +1684,24 @@ export interface BrainHealth {
    * DELETEs can produce dangling references.
    */
   dead_links: number;
-  /** Fraction of entity pages (person/company) with >= 1 inbound link. */
-  link_coverage: number;
-  /** Fraction of entity pages (person/company) with >= 1 structured timeline entry. */
-  timeline_coverage: number;
+  /**
+   * gbrain#4147: entity pages in the coverage denominator. Surfaced so
+   * consumers can tell "0% coverage" from "no entities to grade".
+   */
+  entity_page_count: number;
+  /**
+   * Entity link coverage, or null when entity_page_count is below
+   * MIN_ENTITY_PAGES_FOR_COVERAGE — a 0/0 or single-page ratio is
+   * statistically meaningless and used to read as a hard 0%/100%
+   * (gbrain#4147). Null means "not enough entity pages to grade"; consumers
+   * suppress the percentage AND its remediation actions.
+   */
+  link_coverage: number | null;
+  /**
+   * Fraction of entity pages (person/company) with >= 1 structured timeline
+   * entry, or null below the same small-N floor as link_coverage (#4147).
+   */
+  timeline_coverage: number | null;
   /** Top 5 entities by total link count (in + out). */
   most_connected: Array<{ slug: string; link_count: number }>;
   /**
@@ -1445,34 +1717,20 @@ export interface BrainHealth {
   no_orphans_score: number;          // 0-15
   no_dead_links_score: number;       // 0-10
   /**
-   * v0.30.1 (Cherry D7 + Codex C3): explicit migrations diagnostic surface
-   * exposed to MCP get_health callers so remote agents can detect a wedged
-   * brain WITHOUT shelling SSH + gbrain doctor. Two ledgers (schema +
-   * orchestrator) per Codex T5 namespacing.
+   * Host migration-ledger summary so remote get_health callers can detect a
+   * wedged brain WITHOUT shelling SSH + gbrain doctor. Composed at the op
+   * layer by get_health from src/core/migration-ledger.ts
+   * (migrationLedgerSummary — version strings only, never migration
+   * internals); an unreadable/corrupt ledger degrades to the error variant.
    *
    * `schema_version` ("1") on the parent BrainHealth pins the additive
    * contract — clients should default-handle missing fields and never
    * assume removed ones.
    */
   schema_version?: '1';
-  migrations?: {
-    schema: {
-      /** Current numeric config.version. */
-      version: number;
-      /** Latest available migration. */
-      latest_version: number;
-      /**
-       * Optional drift evidence — names of columns/tables a verify hook
-       * surfaced as missing on opt-in migrations. Empty array means no
-       * drift detected (or no verify hook ran).
-       */
-      verify_drift?: string[];
-    };
-    orchestrator: {
-      pending: Array<{ version: string; name: string; status: 'pending' | 'partial' }>;
-      wedged: Array<{ version: string; name: string; consecutive_partials: number }>;
-    };
-  };
+  migrations?:
+    | { pending: string[]; partial: string[]; wedged: string[]; skipped_future: number }
+    | { error: 'ledger_unreadable' };
 }
 
 // Ingest log
@@ -1557,6 +1815,115 @@ export interface EvalCaptureFailure {
 }
 
 /**
+ * WP2/T3 — CLOSED degradation vocabulary for `HybridSearchMeta.degraded`
+ * (D6). Every stage a search can degrade through has an enumerated name;
+ * consumers (MCP `_meta.retrieval`, telemetry, `--explain`) match on these
+ * codes. Additive-forever: new stages append, existing names never change.
+ *
+ *   embed_unavailable  — no embedding ran (no provider, or provider errored)
+ *   embed_timeout      — every query embed hit the wall-clock deadline
+ *   expansion_failed   — the LLM multi-query expander threw; original only
+ *   expansion_partial  — some (not all) variant embeds survived; results
+ *                        salvaged from the surviving lists (ENG-15)
+ *   rescore_skipped    — original-query embed failed, so the cosine
+ *                        re-score stage was skipped (variant-list salvage)
+ *   vector_arm_failed  — an engine.searchVector arm threw; surviving arms
+ *                        (or keyword) carried the result
+ *   budget_dropped_all — the first result alone exceeded the token budget
+ *                        and NOTHING was returned (GBRAIN_SEARCH_SALVAGE=off
+ *                        strict path — the result set is empty)
+ *   budget_truncated   — the minKeep failsafe kept ONE result truncated to
+ *                        fit the budget (results non-empty but cut; distinct
+ *                        stage so consumers can tell "empty" from "clipped")
+ *   keyword_zero       — the keyword arm returned zero rows on a path where
+ *                        it was the primary recall arm (vector unavailable)
+ *   cache_prestamp     — served from a cache row written before the
+ *                        degradation stamp existed; cleanliness unprovable
+ *   reranker_skipped   — the mode enables the reranker but it did not run:
+ *                        reason `no_key` (provider key absent) or
+ *                        `sunset_short_circuit` (provider dead past its
+ *                        announced date); results are in RRF order
+ *   rerank_passthrough — the reranker was enabled and the provider answered
+ *                        SUCCESSFULLY but with an empty/malformed result set,
+ *                        so results passed through in raw RRF order with no
+ *                        rerank_score (#4648 — distinguishes "reranker off"
+ *                        from "reranker died silently")
+ *   keyword_relaxed_carried — OR-relaxed lexical rows VOTED in fusion because
+ *                        every text vector list came back empty on a
+ *                        vector-enabled run (e.g. mid embed-backfill). The
+ *                        result set leans on noise-shaped rank evidence, so
+ *                        the cache write takes the degraded (short) TTL —
+ *                        otherwise a transitional relaxed-carried row would
+ *                        shadow the recovered pipeline for the full TTL
+ *                        under the same knobs hash (2026-09 red-team).
+ */
+export const DEGRADED_STAGES = [
+  'embed_unavailable',
+  'embed_timeout',
+  'expansion_failed',
+  'expansion_partial',
+  'rescore_skipped',
+  'vector_arm_failed',
+  'budget_dropped_all',
+  'budget_truncated',
+  'keyword_zero',
+  'cache_prestamp',
+  'reranker_skipped',
+  'rerank_passthrough',
+  'keyword_relaxed_carried',
+] as const;
+export type DegradedStage = (typeof DEGRADED_STAGES)[number];
+
+/**
+ * WP2/T3 — enumerated reason codes for degraded stages (D6). NEVER raw
+ * exception text: raw errors go to stderr/telemetry only, so a provider's
+ * error string (which can embed URLs, keys, internal hostnames) never
+ * rides the wire to a remote MCP consumer.
+ */
+export const DEGRADED_REASONS = [
+  'no_provider',
+  'provider_error',
+  'timeout',
+  'variant_embed_failed',
+  'original_embed_failed',
+  'first_result_truncated',
+  'no_key',
+  'sunset_short_circuit',
+  // #4648 — rerank_passthrough reasons (mirror RerankPassThroughReason).
+  'empty_result_set',
+  'malformed_shape',
+] as const;
+export type DegradedReason = (typeof DEGRADED_REASONS)[number];
+
+export interface DegradedStageEntry {
+  stage: DegradedStage;
+  reason?: DegradedReason;
+}
+
+/**
+ * Stages that change RANKING but never RECALL: the result set is complete,
+ * only its order is not what the mode promised. Consumers that reason about
+ * "was recall impaired?" (empty-result copy, the short degraded cache TTL)
+ * skip these; consumers that report "what did not run" keep them.
+ *
+ * Membership is a deliberate list, not "anything reranker-shaped":
+ *   - `reranker_skipped` IS ranking-only: it is a CONFIG state (no key / dead
+ *     provider) that a short TTL cannot fix, so the cache keeps the full TTL.
+ *   - `rerank_passthrough` (#4648) is NOT listed on purpose: the provider
+ *     answered 200 with an empty/malformed set — a TRANSIENT fault where the
+ *     short degraded TTL lets the next query recover a reranked result set
+ *     (master's v0.48.1.0 behavior, kept at the merge). It never reaches the
+ *     empty-result copy because a pass-through implies a non-empty batch.
+ *   - `keyword_relaxed_carried` is recall-shaped by definition (see above).
+ * Pinned by test/degraded-stages-recall.test.ts; a new fail-open stage must be
+ * classified here in the same commit that adds it.
+ */
+export const RANKING_ONLY_DEGRADED_STAGES: ReadonlySet<DegradedStage> = new Set<DegradedStage>(['reranker_skipped']);
+export function affectsRecall(d: { stage?: string; reason?: string } | undefined | null): boolean {
+  return !!d?.stage && !RANKING_ONLY_DEGRADED_STAGES.has(d.stage as DegradedStage);
+}
+
+/**
  * Side-channel metadata that hybridSearch reports about what actually ran.
  * Surfaced via the optional `onMeta` callback in HybridSearchOpts so
  * existing SearchResult[] consumers (Cathedral II, gbrain-evals, etc.)
@@ -1576,18 +1943,64 @@ export interface HybridSearchMeta {
    * command can show "intent: temporal" alongside results to make the
    * weighting decision auditable.
    */
-  intent?: 'entity' | 'temporal' | 'event' | 'general';
+  intent?: 'entity' | 'temporal' | 'event' | 'concept' | 'general';
   /**
    * v0.42 — adaptive return-sizing decision (intent, cap, kept, total).
    * Omitted when the gate is off. Surfaced for `gbrain search --explain`.
    */
   adaptive_return?: import('./search/return-policy.ts').AdaptiveReturnDecision;
   /**
+   * v0.46.15 — searchVector's bounded pagination escalation ended at the HNSW
+   * substrate cap with the page set still underfilled (dense-corpus signal:
+   * the caller asked for more distinct pages than the candidate pool could
+   * yield). Omitted on clean runs. Exhaustion is VISIBLE, not silent.
+   */
+  vector_pool_underfilled?: { escalations: number; innerLimit: number };
+  /**
    * v0.42.3.0 — autocut decision (signal, cut point, kept/total, gapRatio).
    * Omitted when autocut didn't run (no reranker). Surfaced for
    * `gbrain search --explain`.
    */
   autocut?: import('./search/autocut.ts').AutocutDecision;
+  /**
+   * #3995 — guaranteed page-1 relational evidence slot. Present only when a
+   * fired relational arm's answer had to be promoted from beyond the limit
+   * window (fusion overflow) or re-injected after autocut/trim dropped it.
+   * Omitted on clean runs (evidence already on page 1) and when the arm
+   * didn't fire. Surfaced for `gbrain search --explain`.
+   */
+  relational_evidence_slot?: import('./search/relational-recall.ts').RelationalEvidenceSlotDecision;
+  /**
+   * Ranker wave — relational rerank pin decision (knob, relational pages in
+   * the pool, the pinned rows with from/to/fused ranks, how many moved).
+   * Present only when the reranker reordered the pool AND at least one
+   * relational-arm row was pinned; omitted for non-relational queries, pin 0,
+   * and every reranker fail-open path. Surfaced for `gbrain search --explain`.
+   */
+  relational_rerank_pin?: import('./search/relational-rerank-pin.ts').RelationalRerankPinDecision;
+  /**
+   * Ranker wave (Phase E2, Cat 13) — keyword-arm confidence decision:
+   * `margin_ratio` (scale-free `top / (top + second)` over the keyword arm's
+   * fused rows; 1 single row; 0 empty), the raw `top_score` (diagnostics),
+   * and `downweighted` (did the keyword + title lists fuse at weight 0.5).
+   * Present on every main RRF-path result — INCLUDING with the floor off
+   * (`downweighted: false`) — so an operator can calibrate
+   * `search.keyword_arm_confidence_floor` from per-probe margins. Omitted on
+   * the keyword-only fallback paths (no vector arm → no decision).
+   */
+  keyword_arm_confidence?: import('./search/arm-confidence.ts').KeywordArmConfidenceDecision;
+  /**
+   * Ranker wave (Phase E3, Cat 13) — metadata boost gate decision: the
+   * resolved `gate` (`always` | `lexical`), `lexical_voted` (did a strict
+   * keyword, title-arm or relational row reach fusion), `boosts_applied` (did
+   * the backlink / salience / recency / graph-signal / alias-resolved stages
+   * run) and the `reason`. Present on every main RRF-path result — INCLUDING
+   * under `always` (`boosts_applied: true`) — so an operator can count
+   * vector-only-voter queries before flipping `search.metadata_boost_gate`.
+   * Omitted on the keyword-only fallback paths (the lexical arms are the
+   * recall there; the gate is never consulted).
+   */
+  metadata_boost_gate?: import('./search/metadata-boost-gate.ts').MetadataBoostGateDecision;
   /**
    * v0.32.x (search-lite): token budget enforcement metadata. Omitted when
    * no budget was applied (backward-compatible with pre-search-lite
@@ -1598,7 +2011,38 @@ export interface HybridSearchMeta {
     used: number;
     kept: number;
     dropped: number;
+    /**
+     * WP2/T3 (ENG-2/FOV-2) — set when the minKeep failsafe kept ONE result
+     * whose chunk_text was truncated (on a copy) to fit the budget, where
+     * the strict packer would have returned [].
+     */
+    truncated?: boolean;
   };
+  /**
+   * WP2/T3 (D6) — degradation stamp. Empty array = clean run (every stage
+   * ran as configured); entries name what fell over, with enumerated reason
+   * codes only. Always present on hybridSearch-emitted meta so cache rows
+   * carry the stamp; absent only on meta shapes written before this field
+   * existed (surfaced as `cache_prestamp` at hit time).
+   */
+  degraded?: DegradedStageEntry[];
+  /**
+   * 2026-09 fix wave (#3617 follow-up): count of OR-relaxed lexical rows
+   * fetched but EXCLUDED from RRF fusion because the text vector arm was
+   * healthy (the designed demotion). NOT a degraded stage — muting relaxed
+   * noise on a healthy run is normal operation and common (any query with
+   * zero strict lexical matches), so it must not shorten the cache TTL —
+   * but without this field `_meta` implies the lexical arms voted when they
+   * contributed nothing, hiding the demotion from an operator debugging a
+   * miss. Omitted when zero.
+   */
+  relaxed_dropped?: number;
+  /**
+   * WP2/T3 — pre-budget hit count: how many results retrieval produced for
+   * this page BEFORE token-budget enforcement. Lets a consumer distinguish
+   * "0 retrieved" (clean miss) from "N retrieved, budget dropped them".
+   */
+  retrieved_count?: number;
   /**
    * v0.32.x (search-lite): cache hit/miss tracking. Omitted when the
    * semantic query cache wasn't consulted (cache disabled, vector search

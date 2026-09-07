@@ -1,6 +1,11 @@
 import { createHash, randomBytes } from 'crypto';
 import type { Page, PageInput, PageType, Chunk, SearchResult, StalePageRow } from './types.ts';
-import type { Take, TakeKind } from './engine.ts';
+import type { Take, TakeKind, TakeHit } from './engine.ts';
+import type { StaleTakeRow } from './takes-row-types.ts';
+// Leaf modules (no imports) — safe here without a cycle. Single source of
+// truth for the hash-ephemeral frontmatter keys shared with the importer.
+import { QUARANTINE_KEY, CONTENT_FLAG_KEY } from './quarantine.ts';
+import { EMBED_SKIP_KEY } from './embed-skip.ts';
 
 /**
  * SHA-256 hash a token/secret for storage. Never store plaintext tokens.
@@ -53,10 +58,84 @@ export function validateSlug(slug: string): string {
 }
 
 /**
+ * The extract_atoms completion marker key. The phase stamps
+ * `substring(content_hash, 1, 16)` under this key when a page has been
+ * mined; eligibility is `frontmatter->>ATOMS_SCAN_HASH_KEY <> substring
+ * (content_hash, 1, 16)`. Owned by the phase (and the trusted local CLI);
+ * untrusted remote writers must not set it (import-file.ts strips it on
+ * `remote === true` so a remote put_page cannot suppress mining).
+ */
+export const ATOMS_SCAN_HASH_KEY = 'atoms_scan_hash';
+
+/**
+ * Frontmatter keys excluded from the content hash. Timestamp-bearing keys
+ * (`captured_at`/`ingested_at`, stamped per capture call) and gate-derived
+ * sanity markers (quarantine / content_flag / embed_skip, re-derived
+ * deterministically on every import) would otherwise churn the hash on
+ * every write and defeat the import skip — full rationale at the CV8/#1699
+ * comment in `src/core/import-file.ts`.
+ */
+export const HASH_EPHEMERAL_FRONTMATTER_KEYS: readonly string[] = [
+  'captured_at',
+  'ingested_at',
+  QUARANTINE_KEY,
+  CONTENT_FLAG_KEY,
+  EMBED_SKIP_KEY,
+  // Same bug class as captured_at (CV8) and the gate markers (#1699):
+  // extract-atoms stamps `atoms_scan_hash` INTO the frontmatter as its
+  // completion marker, and eligibility compares that marker against
+  // substring(content_hash, 1, 16). Without this exclusion, writing the
+  // marker changes the very hash it is compared against, so every scanned
+  // page re-arms on the next export->sync and the LLM extraction re-mines
+  // the same sources into paraphrased near-duplicate atoms forever
+  // (paraphrases defeat content_hash_duplicates). The marker is re-derived
+  // deterministically from the body, so dropping it from the hash is safe.
+  ATOMS_SCAN_HASH_KEY,
+];
+
+/**
  * SHA-256 hash of page content, used for import idempotency.
- * Hashes all PageInput fields to match importFromContent's hash algorithm.
+ *
+ * #3694: this is now THE canonical formula, byte-identical to the importer's
+ * (`importFromContent`). Pre-fix, this helper (used by both engines' putPage
+ * fallback) hashed a different shape — no ephemeral-key strip, no tags — so
+ * the same logical page got one hash from `putPage` and another from
+ * `gbrain sync`/import, and every putPage→sync roundtrip re-chunked +
+ * re-embedded unchanged content (real, unbounded embedding spend).
+ *
+ * Shape (field order is load-bearing — JSON.stringify serializes insertion
+ * order and the digest is over the bytes):
+ *   { title, type, compiled_truth, timeline||'', frontmatter*, tags* }
+ * where frontmatter* is a copy stripped of HASH_EPHEMERAL_FRONTMATTER_KEYS
+ * and the `tags` key, and tags* is `page.tags ?? frontmatter.tags` sorted
+ * (importer parity: parseMarkdown hoists tags out of frontmatter; putPage
+ * callers usually leave them inside — both now hash identically).
  */
 export function contentHash(page: PageInput): string {
+  const fm: Record<string, unknown> = { ...(page.frontmatter || {}) };
+  for (const k of HASH_EPHEMERAL_FRONTMATTER_KEYS) delete fm[k];
+  const rawTags = page.tags ?? fm.tags;
+  delete fm.tags;
+  const tags = Array.isArray(rawTags) ? rawTags.map(t => String(t)).sort() : [];
+  return createHash('sha256')
+    .update(JSON.stringify({
+      title: page.title,
+      type: page.type,
+      compiled_truth: page.compiled_truth,
+      timeline: page.timeline || '',
+      frontmatter: fm,
+      tags,
+    }))
+    .digest('hex');
+}
+
+/**
+ * The pre-#3694 putPage-side formula (no ephemeral strip, no tags array).
+ * Kept ONLY so the importer can recognize a DB row written by the old
+ * formula whose content is actually unchanged, stamp it with the canonical
+ * hash, and skip the pointless re-chunk/re-embed. Do not use in new code.
+ */
+export function contentHashLegacy(page: PageInput): string {
   return createHash('sha256')
     .update(JSON.stringify({
       title: page.title,
@@ -66,6 +145,23 @@ export function contentHash(page: PageInput): string {
       frontmatter: page.frontmatter || {},
     }))
     .digest('hex');
+}
+
+/**
+ * True when a page body carries no real content (null/undefined/whitespace).
+ *
+ * A routine page edit is a read-modify-write: read the page, change it, put
+ * it back. If the read intermittently returns empty (a store/consistency
+ * hiccup, or a caller that assembled content from a failed read), the "edit"
+ * is applied to nothing and `putPage` persists a blank body OVER real content
+ * — `putPage`'s ON CONFLICT sets `compiled_truth = EXCLUDED.compiled_truth`
+ * unconditionally, so the page is silently destroyed. Observed in production:
+ * a live task/notes page wiped down to just its frontmatter, caught only
+ * because the agent re-read the page and rebuilt it by hand. `isBlankBody`
+ * is the predicate `putPage` uses to refuse that destructive overwrite.
+ */
+export function isBlankBody(body: string | null | undefined): boolean {
+  return body == null || body.trim() === '';
 }
 
 /**
@@ -110,6 +206,12 @@ export function rowToPage(row: Record<string, unknown>): Page {
   const sourceUri = row.source_uri === undefined ? undefined : (row.source_uri as string | null);
   const ingestedVia = row.ingested_via === undefined ? undefined : (row.ingested_via as string | null);
   const ingestedAt = readOptionalDate(row.ingested_at);
+  // #3507: the CR tier the page was last embedded under (three-state, same
+  // pattern as the provenance columns above). Re-embed paths (`embed --stale`
+  // and friends) read this to reproduce the page's stored wrapping convention.
+  const contextualRetrievalMode = row.contextual_retrieval_mode === undefined
+    ? undefined
+    : (row.contextual_retrieval_mode as Page['contextual_retrieval_mode']);
   return {
     id: row.id as number,
     slug: row.slug as string,
@@ -135,6 +237,7 @@ export function rowToPage(row: Record<string, unknown>): Page {
     ...(sourceUri !== undefined && { source_uri: sourceUri }),
     ...(ingestedVia !== undefined && { ingested_via: ingestedVia }),
     ...(ingestedAt !== undefined && { ingested_at: ingestedAt }),
+    ...(contextualRetrievalMode !== undefined && { contextual_retrieval_mode: contextualRetrievalMode }),
     // v0.31.12: propagate source_id so downstream callers (embed, reconcile-links)
     // can thread it through getChunks / upsertChunks without defaulting to 'default'.
     // v0.32.8: Page.source_id is required. Every SELECT feeding rowToPage now
@@ -329,6 +432,10 @@ export function rowToChunk(row: Record<string, unknown>, includeEmbedding = fals
     parent_symbol_path: (row.parent_symbol_path as string[] | null | undefined) ?? null,
     doc_comment: (row.doc_comment as string | null | undefined) ?? null,
     symbol_name_qualified: (row.symbol_name_qualified as string | null | undefined) ?? null,
+    modality: (row.modality as 'text' | 'image' | undefined) ?? undefined,
+    // Only present when the SELECT included it (getChunks); undefined elsewhere
+    // so callers can tell "not selected" from "vector present".
+    ...(row.embedding_is_null !== undefined && { embedding_is_null: Boolean(row.embedding_is_null) }),
   };
 }
 
@@ -380,6 +487,19 @@ export function rowToSearchResult(row: Record<string, unknown>): SearchResult {
       result.effective_date_source = raw;
     }
   }
+  if (typeof row.message_id === 'string' && row.message_id.trim().length > 0) {
+    result.message_id = row.message_id;
+  }
+  if (typeof row.thread_id === 'string' && row.thread_id.length > 0) {
+    result.thread_id = row.thread_id;
+  }
+  if (
+    result.message_id &&
+    typeof row.source_subject === 'string' &&
+    row.source_subject.length > 0
+  ) {
+    result.source_subject = row.source_subject;
+  }
   return result;
 }
 
@@ -426,4 +546,54 @@ export function takeRowToTake(row: Record<string, unknown>): Take {
     created_at: isoOrNull(row.created_at) ?? '',
     updated_at: isoOrNull(row.updated_at) ?? '',
   };
+}
+
+/**
+ * Convert a takes search-hit SQL row to the `TakeHit` shape. The Postgres
+ * driver returns int8 columns (`take_id`/`page_id` are BIGSERIAL-backed) as
+ * native BigInt, which crashes JSON.stringify at the MCP/CLI serialization
+ * boundary (#2450-class). Number() is the same 2^53 envelope takeRowToTake
+ * already accepts for these ids.
+ */
+export function takeHitRowToHit(row: Record<string, unknown>): TakeHit {
+  return {
+    take_id: Number(row.take_id),
+    page_id: Number(row.page_id),
+    page_slug: String(row.page_slug ?? ''),
+    row_num: Number(row.row_num),
+    claim: String(row.claim),
+    kind: row.kind as TakeKind,
+    holder: String(row.holder),
+    weight: Number(row.weight),
+    score: Number(row.score),
+  };
+}
+
+/**
+ * Convert a stale-take SQL row to the numeric `StaleTakeRow` contract.
+ * Postgres returns BIGINT columns as BigInt/string values, while PGLite may
+ * already return numbers; normalize both engines at their shared boundary.
+ */
+export function staleTakeRowToRow(row: Record<string, unknown>): StaleTakeRow {
+  return {
+    take_id: Number(row.take_id),
+    page_slug: String(row.page_slug ?? ''),
+    row_num: Number(row.row_num),
+    claim: String(row.claim),
+  };
+}
+
+/**
+ * JSON replacer: `bigint` → string, matching the postgres.js wire shape (int8
+ * comes back as a string on the routed path). Lets any op-output serializer
+ * round-trip bigint columns (e.g. a `BIGSERIAL` `id`) instead of throwing
+ * `TypeError: Do not know how to serialize a BigInt`. Shared by cli.ts's
+ * local-result normalizer and the commands that stringify results themselves
+ * (`gbrain call`, the extract explain JSON view) — commands import it from
+ * here, never from the dispatcher. NOTE: no double-dash flag literals in this
+ * comment — the flag-registry generator harvests them from every module a
+ * command transitively imports, and utils.ts is imported by nearly all.
+ */
+export function bigintToStringReplacer(_key: string, value: unknown): unknown {
+  return typeof value === 'bigint' ? value.toString() : value;
 }

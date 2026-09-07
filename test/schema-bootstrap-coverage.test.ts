@@ -1,6 +1,12 @@
 /**
- * CI guard: PGLITE_SCHEMA_SQL must not forward-reference state that
- * `applyForwardReferenceBootstrap` doesn't know how to create.
+ * CI guard: NEITHER embedded schema blob may forward-reference state that
+ * its engine's `applyForwardReferenceBootstrap` doesn't know how to create.
+ * Two halves: the PGLite checks below guard PGLITE_SCHEMA_SQL against the
+ * pglite-engine bootstrap; the #4657 Postgres-blob gate (end of file)
+ * guards SCHEMA_SQL against src/core/postgres-engine/
+ * forward-reference-bootstrap.ts. A reference covered on one blob is NOT
+ * automatically covered on the other (dream_verdicts exists only in the
+ * Postgres blob).
  *
  * Background: gbrain ships an "embedded latest schema" blob
  * (`pglite-schema.ts`) for fast bootstraps, alongside a numbered migration
@@ -18,9 +24,12 @@
  * `REQUIRED_BOOTSTRAP_COVERAGE`.
  *
  * **When you add a new schema-blob forward reference:**
- *   1. Extend `applyForwardReferenceBootstrap` in pglite-engine.ts +
- *      postgres-engine.ts to add the new state.
- *   2. Add an entry to `REQUIRED_BOOTSTRAP_COVERAGE` below.
+ *   1. Extend `applyForwardReferenceBootstrap` in pglite-engine.ts and/or
+ *      src/core/postgres-engine/forward-reference-bootstrap.ts (whichever
+ *      blob(s) carry the reference) to add the new state.
+ *   2. Add an entry to `REQUIRED_BOOTSTRAP_COVERAGE` below (PGLite side);
+ *      the Postgres-blob gate is parser-driven and needs no registry entry
+ *      (an intentional non-probe goes in POSTGRES_INDEX_REF_EXEMPTIONS).
  *   3. This test will pass.
  *
  * If you add a forward reference but skip step 1, this test fails. If you
@@ -37,6 +46,10 @@ import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 // running applyForwardReferenceBootstrap against fresh PGlite instances. A
 // snapshot-loaded engine would skip the bootstrap entirely.
 delete process.env.GBRAIN_PGLITE_SNAPSHOT;
+
+// Single home for the Postgres bootstrap's source path (moved once already,
+// #4477 — keep the three source-pinning tests below on one literal).
+const POSTGRES_BOOTSTRAP_PATH = 'src/core/postgres-engine/forward-reference-bootstrap.ts';
 
 // Forward-reference targets that PGLITE_SCHEMA_SQL requires.
 // When you add a new one, extend this list AND the bootstrap.
@@ -121,6 +134,11 @@ const REQUIRED_BOOTSTRAP_COVERAGE: ForwardReference[] = [
   // them before SCHEMA_SQL replay creates the FK + index.
   { kind: 'column', table: 'oauth_clients', column: 'source_id' },
   { kind: 'column', table: 'oauth_clients', column: 'federated_read' },
+  // WP4 (v127) — per-client MCP tool surface + operator-lock marker. Not
+  // indexed, but migration-added AND present in the blob's CREATE TABLE (the
+  // v121 mask class), so the bootstrap adds them on pre-v127 brains.
+  { kind: 'column', table: 'oauth_clients', column: 'surface' },
+  { kind: 'column', table: 'oauth_clients', column: 'surface_set_by' },
   // v0.26.5 (v34) — promotes archive lifecycle from JSONB config to real
   // columns on sources. CREATE TABLE IF NOT EXISTS is a no-op on existing
   // sources tables, so the visibility filters in search/list_pages that
@@ -168,6 +186,25 @@ const REQUIRED_BOOTSTRAP_COVERAGE: ForwardReference[] = [
   // SCHEMA_SQL replay creates the index. Powers `gbrain extract --stale` + the
   // `links_extraction_lag` doctor check.
   { kind: 'column', table: 'pages', column: 'links_extracted_at' },
+  // v121 — referenced by the timeline event lookup and dedup indexes before
+  // the numbered migration can add the column on an existing brain.
+  { kind: 'column', table: 'timeline_entries', column: 'event_page_id' },
+  // v7-era — surfaced by the #2626-class scanner sweep: both columns are
+  // migration-added (v7) AND referenced by blob indexes
+  // (`idx_minion_jobs_timeout` partial on timeout_at, the partial UNIQUE
+  // `uniq_minion_jobs_idempotency` on idempotency_key). A pre-v7 minion_jobs
+  // wedges the blob replay exactly like the v121 incident.
+  { kind: 'column', table: 'minion_jobs', column: 'timeout_at' },
+  { kind: 'column', table: 'minion_jobs', column: 'idempotency_key' },
+  // v0.46.26 private-queue lifecycle: blob indexes
+  // idx_minion_jobs_private_queue_recovery / _owner reference the owner and
+  // lease columns; a pre-upgrade minion_jobs wedges blob replay without the
+  // bootstrap ALTERs (same class as v121).
+  { kind: 'column', table: 'minion_jobs', column: 'private_queue_owner_job_id' },
+  { kind: 'column', table: 'minion_jobs', column: 'private_queue_lease_until' },
+  // Token rides the same bootstrap ALTER; registering it guards any FUTURE
+  // blob index on it against the same wedge.
+  { kind: 'column', table: 'minion_jobs', column: 'private_queue_owner_token' },
 ];
 
 test('applyForwardReferenceBootstrap covers every forward reference declared in REQUIRED_BOOTSTRAP_COVERAGE', async () => {
@@ -240,6 +277,10 @@ test('applyForwardReferenceBootstrap covers every forward reference declared in 
       DROP INDEX IF EXISTS idx_oauth_clients_federated_read;
       ALTER TABLE oauth_clients DROP COLUMN IF EXISTS source_id;
       ALTER TABLE oauth_clients DROP COLUMN IF EXISTS federated_read;
+      -- WP4 (v127) strip: surface columns are migration-added; bootstrap
+      -- must re-add them.
+      ALTER TABLE oauth_clients DROP COLUMN IF EXISTS surface;
+      ALTER TABLE oauth_clients DROP COLUMN IF EXISTS surface_set_by;
 
       -- v0.40.3.0 v90 + v91 column strips so applyForwardReferenceBootstrap
       -- has work to do. Only strip pages columns + the trigger; sources
@@ -253,6 +294,28 @@ test('applyForwardReferenceBootstrap covers every forward reference declared in 
       ALTER TABLE pages DROP COLUMN IF EXISTS generation;
       ALTER TABLE pages DROP COLUMN IF EXISTS contextual_retrieval_mode;
       ALTER TABLE pages DROP COLUMN IF EXISTS corpus_generation;
+
+      DROP INDEX IF EXISTS idx_timeline_event_dedup;
+      DROP INDEX IF EXISTS idx_timeline_event_page;
+      ALTER TABLE timeline_entries DROP CONSTRAINT IF EXISTS timeline_entries_event_page_id_fkey;
+      ALTER TABLE timeline_entries DROP COLUMN IF EXISTS event_page_id;
+
+      -- v7 minion_jobs strip (#2626 class sweep): timeout_at + idempotency_key
+      -- are migration-added and blob-indexed; strip so bootstrap must re-add.
+      DROP INDEX IF EXISTS idx_minion_jobs_timeout;
+      DROP INDEX IF EXISTS uniq_minion_jobs_idempotency;
+      ALTER TABLE minion_jobs DROP COLUMN IF EXISTS timeout_at;
+      ALTER TABLE minion_jobs DROP COLUMN IF EXISTS idempotency_key;
+
+      -- v136 private-queue strip: owner/token/lease are migration-added and
+      -- blob-indexed; without these drops the three REQUIRED_BOOTSTRAP_COVERAGE
+      -- entries assert on columns initSchema already created (vacuous) and the
+      -- needsMinionJobsPrivateQueue bootstrap branch never executes.
+      DROP INDEX IF EXISTS idx_minion_jobs_private_queue_recovery;
+      DROP INDEX IF EXISTS idx_minion_jobs_private_queue_owner;
+      ALTER TABLE minion_jobs DROP COLUMN IF EXISTS private_queue_owner_job_id;
+      ALTER TABLE minion_jobs DROP COLUMN IF EXISTS private_queue_owner_token;
+      ALTER TABLE minion_jobs DROP COLUMN IF EXISTS private_queue_lease_until;
     `);
 
     // Note: we don't strip sources.archived* here because they're inline in the
@@ -260,6 +323,14 @@ test('applyForwardReferenceBootstrap covers every forward reference declared in 
     // earlier `DROP TABLE IF EXISTS sources CASCADE` already nuked them.
     // The bootstrap's needsPagesBootstrap branch recreates sources without the
     // archive columns; the new needsSourcesArchive probe adds them.
+
+    const { rows: preBootstrapTimelineEventPageId } = await db.query(`
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public'
+        AND table_name = 'timeline_entries'
+        AND column_name = 'event_page_id'
+    `);
+    expect(preBootstrapTimelineEventPageId).toHaveLength(0);
 
     // Run bootstrap in isolation (NOT initSchema). This is what we're testing.
     await (engine as any).applyForwardReferenceBootstrap();
@@ -325,6 +396,34 @@ test('after bootstrap, PGLITE_SCHEMA_SQL replays without crashing on missing for
       ALTER TABLE pages DROP COLUMN IF EXISTS import_filename;
       ALTER TABLE pages DROP COLUMN IF EXISTS salience_touched_at;
       ALTER TABLE pages DROP COLUMN IF EXISTS emotional_weight;
+
+      DROP INDEX IF EXISTS idx_timeline_event_dedup;
+      DROP INDEX IF EXISTS idx_timeline_event_page;
+      ALTER TABLE timeline_entries DROP CONSTRAINT IF EXISTS timeline_entries_event_page_id_fkey;
+      ALTER TABLE timeline_entries DROP COLUMN IF EXISTS event_page_id;
+
+      -- v7 minion_jobs strip (#2626 class sweep): the SCHEMA_SQL replay would
+      -- crash on idx_minion_jobs_timeout / uniq_minion_jobs_idempotency
+      -- without the bootstrap re-adding these migration-added columns.
+      DROP INDEX IF EXISTS idx_minion_jobs_timeout;
+      DROP INDEX IF EXISTS uniq_minion_jobs_idempotency;
+      ALTER TABLE minion_jobs DROP COLUMN IF EXISTS timeout_at;
+      ALTER TABLE minion_jobs DROP COLUMN IF EXISTS idempotency_key;
+
+      -- v136 private-queue strip: the SCHEMA_SQL replay would crash on
+      -- idx_minion_jobs_private_queue_recovery / _owner without the bootstrap
+      -- re-adding these migration-added columns (the v121 wedge class).
+      DROP INDEX IF EXISTS idx_minion_jobs_private_queue_recovery;
+      DROP INDEX IF EXISTS idx_minion_jobs_private_queue_owner;
+      ALTER TABLE minion_jobs DROP COLUMN IF EXISTS private_queue_owner_job_id;
+      ALTER TABLE minion_jobs DROP COLUMN IF EXISTS private_queue_owner_token;
+      ALTER TABLE minion_jobs DROP COLUMN IF EXISTS private_queue_lease_until;
+
+      -- WP4 (v127) strip: surface columns + the wedge-signal index; replay
+      -- must succeed from the pre-v127 shape.
+      DROP INDEX IF EXISTS idx_minion_jobs_queue_status_updated;
+      ALTER TABLE oauth_clients DROP COLUMN IF EXISTS surface;
+      ALTER TABLE oauth_clients DROP COLUMN IF EXISTS surface_set_by;
     `);
 
     // Bootstrap, then schema replay. Either step crashing fails the test.
@@ -578,16 +677,72 @@ function parseAlterAddColumns(sql: string): Array<{ table: string; column: strin
   return result;
 }
 
+/**
+ * The coverage predicate for blob index-column references, extracted so the
+ * v121-regression unit test below can exercise it with synthetic inputs.
+ *
+ * v0.42.58 (#2626 class): CREATE TABLE presence must NOT count as coverage
+ * for a column that ANY migration also adds via ALTER TABLE ADD COLUMN. The
+ * migration's existence proves pre-existing tables can lack the column, and
+ * on those brains `CREATE TABLE IF NOT EXISTS` no-ops — so the blob's
+ * CREATE INDEX crashes initSchema before runMigrations can help. For such
+ * columns, only an applyForwardReferenceBootstrap ALTER counts. This is
+ * exactly how `timeline_entries.event_page_id` (v121, Life Chronicle) shipped
+ * a P0 upgrade wedge past the old predicate: it was in the current CREATE
+ * TABLE body, so the check passed while every pre-v121 brain wedged.
+ */
+function buildIndexRefCoveragePredicate(
+  tableColumns: Map<string, Set<string>>,
+  bootstrapAdds: Array<{ table: string; column: string }>,
+  migrationAddedKeys: Set<string>,
+): (table: string, column: string) => boolean {
+  return (table: string, column: string): boolean => {
+    const inBootstrap = bootstrapAdds.some(a => a.table === table && a.column === column);
+    if (inBootstrap) return true;
+    // Migration-added columns are forward references by definition —
+    // CREATE TABLE presence is exactly the mask that hid the v121 wedge.
+    if (migrationAddedKeys.has(`${table}.${column}`)) return false;
+    const cols = tableColumns.get(table);
+    return Boolean(cols && cols.has(column));
+  };
+}
+
+test('buildIndexRefCoveragePredicate: CREATE TABLE presence does not mask migration-added columns (v121 regression shape)', () => {
+  const tableColumns = new Map([['timeline_entries', new Set(['id', 'event_page_id'])]]);
+  const migrationAdded = new Set(['timeline_entries.event_page_id']);
+
+  // The exact pre-fix v121 shape: column in CREATE TABLE, added by migration,
+  // NO bootstrap probe → must be UNCOVERED (old predicate said covered).
+  const withoutProbe = buildIndexRefCoveragePredicate(tableColumns, [], migrationAdded);
+  expect(withoutProbe('timeline_entries', 'event_page_id')).toBe(false);
+  // Plain blob-native column (not migration-added) stays covered by CREATE TABLE.
+  expect(withoutProbe('timeline_entries', 'id')).toBe(true);
+
+  // With the bootstrap probe present, the same column is covered.
+  const withProbe = buildIndexRefCoveragePredicate(
+    tableColumns,
+    [{ table: 'timeline_entries', column: 'event_page_id' }],
+    migrationAdded,
+  );
+  expect(withProbe('timeline_entries', 'event_page_id')).toBe(true);
+});
+
 test('every CREATE INDEX column in PGLITE_SCHEMA_SQL is covered by CREATE TABLE or bootstrap (A2 static check)', async () => {
   // The structural test that closes the 11-incident wedge class. Static
   // contract: every column referenced by a CREATE INDEX in PGLITE_SCHEMA_SQL
-  // must be either (a) declared in the current CREATE TABLE body, or
-  // (b) added by `applyForwardReferenceBootstrap` in pglite-engine.ts.
+  // must be either (a) declared in the current CREATE TABLE body AND not
+  // added by any migration (see buildIndexRefCoveragePredicate — migration-
+  // added columns are forward references even when the CREATE TABLE body has
+  // them), or (b) added by `applyForwardReferenceBootstrap` in
+  // pglite-engine.ts.
   //
   // Codex outside-voice review caught the 11th wedge: composite-index second
   // columns (`provider_id` in `(job_id, provider_id)`) are forward references
   // that earlier extractors missed. This parser walks the full column list
   // of every index — composite or not — and asserts each one is covered.
+  // The 12th wedge (v121 `timeline_entries.event_page_id`, #2626 #2594 #2579
+  // #2537 #2536) slipped through because CREATE TABLE presence masked the
+  // forward reference; the predicate now cross-references MIGRATIONS.
   //
   // Self-updating: when a future migration adds a CREATE INDEX in
   // PGLITE_SCHEMA_SQL on a column that bootstrap doesn't yet provide, this
@@ -595,6 +750,7 @@ test('every CREATE INDEX column in PGLITE_SCHEMA_SQL is covered by CREATE TABLE 
   const { readFileSync } = await import('fs');
   const { resolve: resolvePath } = await import('path');
   const { PGLITE_SCHEMA_SQL } = await import('../src/core/pglite-schema.ts');
+  const { extractAddedColumnsFromMigrations } = await import('./helpers/extract-added-columns.ts');
 
   const enginePath = resolvePath(process.cwd(), 'src/core/pglite-engine.ts');
   const engineSrc = readFileSync(enginePath, 'utf-8');
@@ -602,20 +758,22 @@ test('every CREATE INDEX column in PGLITE_SCHEMA_SQL is covered by CREATE TABLE 
   const tableColumns = parseBaseTableColumns(PGLITE_SCHEMA_SQL);
   const indexRefs = parseIndexColumnReferences(PGLITE_SCHEMA_SQL);
   const bootstrapAdds = parseAlterAddColumns(engineSrc);
+  const migrationAddedKeys = new Set(
+    extractAddedColumnsFromMigrations().map(a => `${a.table}.${a.column}`),
+  );
 
-  // Build the "covered" set: for each (table, column) pair, true iff it's in
-  // the table's CREATE TABLE columns OR added by an ALTER TABLE in the
-  // bootstrap function.
-  const covered = (table: string, column: string): boolean => {
-    const cols = tableColumns.get(table);
-    if (cols && cols.has(column)) return true;
-    return bootstrapAdds.some(a => a.table === table && a.column === column);
-  };
+  const covered = buildIndexRefCoveragePredicate(tableColumns, bootstrapAdds, migrationAddedKeys);
 
   // Sanity checks: parser caught the codex case AND bootstrap provides it.
   expect(indexRefs).toContainEqual({ table: 'subagent_messages', column: 'provider_id' });
   expect(bootstrapAdds).toContainEqual({ table: 'subagent_messages', column: 'provider_id' });
   expect(covered('subagent_messages', 'provider_id')).toBe(true);
+
+  // Direct pin of the v121 incident: the column is migration-added, blob-
+  // indexed, and MUST be bootstrap-covered.
+  expect(migrationAddedKeys.has('timeline_entries.event_page_id')).toBe(true);
+  expect(indexRefs.some(r => r.table === 'timeline_entries' && r.column === 'event_page_id')).toBe(true);
+  expect(bootstrapAdds).toContainEqual({ table: 'timeline_entries', column: 'event_page_id' });
 
   // The actual contract: every index column reference must be covered.
   const uncovered: Array<{ table: string; column: string }> = [];
@@ -629,10 +787,13 @@ test('every CREATE INDEX column in PGLITE_SCHEMA_SQL is covered by CREATE TABLE 
     const list = uncovered.map(u => `  ${u.table}.${u.column}`).join('\n');
     throw new Error(
       `PGLITE_SCHEMA_SQL has ${uncovered.length} CREATE INDEX column reference(s) ` +
-      `that are neither in the table's CREATE TABLE body nor added by ` +
-      `applyForwardReferenceBootstrap:\n${list}\n\n` +
+      `that are not safely covered (in the CREATE TABLE body AND not migration-added, ` +
+      `or added by applyForwardReferenceBootstrap):\n${list}\n\n` +
       `Fix: extend applyForwardReferenceBootstrap in src/core/pglite-engine.ts ` +
-      `(and the matching Postgres engine) with the missing ALTER TABLE ADD COLUMN.`,
+      `(and the matching Postgres engine) with the missing ALTER TABLE ADD COLUMN. ` +
+      `A column that is BOTH in the blob's CREATE TABLE AND added by a migration ` +
+      `is a forward reference for pre-existing tables — CREATE TABLE presence ` +
+      `does not cover it (that mask shipped the v121 upgrade wedge).`,
     );
   }
 }, 30000);
@@ -665,6 +826,15 @@ test('every CREATE INDEX column in PGLITE_SCHEMA_SQL is covered by CREATE TABLE 
 // ─────────────────────────────────────────────────────────────────
 
 const COLUMN_EXEMPTIONS = new Set<string>([
+  // takes.embedding: the takes table is migration-only (no CREATE TABLE in
+  // PGLITE_SCHEMA_SQL / src/schema.sql), so there is no schema-blob forward
+  // reference for the bootstrap to trip on. The column is created inline in
+  // the takes CREATE TABLE and re-created by migration v126's handler with
+  // the CONFIGURED embedding dimension (dynamic width — cannot be a static
+  // blob column), and idx_takes_embedding_hnsw is created in the same
+  // migration block. Fresh installs and upgrades both get the column + index
+  // from the migration chain, never from the bootstrap.
+  'takes.embedding',
   // T7 — search_telemetry rank-1 drift columns (migration v111). search_telemetry
   // is created entirely by migration v57 (not in the schema blob), so the v57+v111
   // chain handles fresh + upgrade; no CREATE INDEX references these columns, so
@@ -761,6 +931,38 @@ const COLUMN_EXEMPTIONS = new Set<string>([
   'minion_jobs.budget_remaining_cents',
   'minion_jobs.budget_owner_job_id',
   'minion_jobs.budget_root_owner_id',
+  // #4152 (migration v129) — triage-v1 columns on dream_verdicts. Same
+  // precedent as facts.dimension et al: dream_verdicts is migration-created
+  // on PGLite (v30, absent from PGLITE_SCHEMA_SQL), so no schema-blob
+  // forward reference can exist; no index references these columns; and
+  // every reader (runTriagePass cache-validity check) treats NULL as a
+  // legacy-era cache miss, so pre-v129 rows are invisible-by-design until
+  // re-judged. Column-only, no bootstrap probe needed.
+  'dream_verdicts.score',
+  'dream_verdicts.content_type',
+  'dream_verdicts.segments',
+  'dream_verdicts.entities',
+  'dream_verdicts.model',
+  'dream_verdicts.triage_version',
+  // #4482 (migration v141) — expected-limit stop counter. Same precedent as
+  // query_cache.knobs_hash et al: extract_rollup_7d is migration-created
+  // (v106, absent from PGLITE_SCHEMA_SQL), so no schema-blob forward
+  // reference can exist; no index references the column; and both consumers
+  // handle absence explicitly (the rollup writer retries the pre-v141
+  // statement shape, doctor's extract_health falls back to a 0-column
+  // query). Column-only, no bootstrap probe needed.
+  'extract_rollup_7d.expected_limit_count',
+  // #4069 (migration v143) — verdict TTL column. The PGLite half of this
+  // exemption is correct: dream_verdicts is migration-created on PGLite
+  // (v30, absent from PGLITE_SCHEMA_SQL), so no PGLite-blob forward
+  // reference exists. But the POSTGRES blob (src/schema.sql) DOES carry
+  // dream_verdicts + dream_verdicts_expires_idx, which forward-references
+  // this migration-added column — that gap wedged every pre-v143 Postgres
+  // upgrade (#4657, 4th recurrence of the class). The Postgres bootstrap
+  // now ALTERs it (probe dream_verdicts_expires_at_exists), pinned by the
+  // Postgres-blob gate test below and the e2e pre-v143 convergence case.
+  // This exemption only silences the PGLite column-only check.
+  'dream_verdicts.expires_at',
 ]);
 
 test('every ALTER TABLE ADD COLUMN in MIGRATIONS is covered by applyForwardReferenceBootstrap (column-only class)', async () => {
@@ -874,6 +1076,163 @@ test('extractAlterAddColumnsFromSql handles representative migration SQL shapes'
   expect(fn('ALTER TABLE IF EXISTS ONLY content_chunks ADD COLUMN language TEXT')).toEqual([
     { table: 'content_chunks', column: 'language' },
   ]);
+});
+
+// ─────────────────────────────────────────────────────────────────
+// v0.46.26 private-queue guard symmetry — Postgres half (#4332).
+// The PGLite bootstrap is exercised live above (strip → bootstrap →
+// assert), but PostgresEngine.applyForwardReferenceBootstrap only runs
+// against real Postgres (test/e2e/postgres-bootstrap.test.ts, DATABASE_URL-
+// gated). Before this pin, deleting the entire Postgres private-queue
+// bootstrap block broke zero locally-runnable tests. This source-text
+// assertion is the local half of the guard; the e2e file is the live half.
+// ─────────────────────────────────────────────────────────────────
+
+test('postgres-engine.ts bootstrap carries the private-queue ALTERs and probes (guard symmetry with pglite-engine.ts)', async () => {
+  const { readFileSync } = await import('fs');
+  const { resolve: resolvePath } = await import('path');
+  // #4477 peeled the Postgres forward-reference bootstrap out of the
+  // postgres-engine.ts façade into its module dir; the guard follows the
+  // block to its current home.
+  const enginePath = resolvePath(process.cwd(), POSTGRES_BOOTSTRAP_PATH);
+  const engineSrc = readFileSync(enginePath, 'utf-8');
+  const normalized = engineSrc.replace(/\s+/g, ' ');
+
+  // The exact three ALTERs the PGLite bootstrap applies — same statements,
+  // same types, same FK semantics — must exist verbatim in the Postgres
+  // bootstrap (modulo whitespace).
+  for (const stmt of [
+    'ALTER TABLE minion_jobs ADD COLUMN IF NOT EXISTS private_queue_owner_job_id INTEGER REFERENCES minion_jobs(id) ON DELETE SET NULL;',
+    'ALTER TABLE minion_jobs ADD COLUMN IF NOT EXISTS private_queue_owner_token TEXT;',
+    'ALTER TABLE minion_jobs ADD COLUMN IF NOT EXISTS private_queue_lease_until TIMESTAMPTZ;',
+  ]) {
+    expect(normalized).toContain(stmt);
+  }
+
+  // The token probe (749a7dcb) is load-bearing: neither blob index references
+  // private_queue_owner_token, so a token-only-missing brain (partial
+  // upgrade) is repairable ONLY through this probe triggering the ALTER
+  // block. The owner/lease probes ride the same information_schema query.
+  expect(normalized).toContain('minion_jobs_pq_token_exists');
+  expect(normalized).toContain('minion_jobs_pq_owner_exists');
+  expect(normalized).toContain('minion_jobs_pq_lease_exists');
+
+  // The structural extractor sees the same three ALTERs (keeps this guard
+  // aligned with the parser-based coverage machinery above).
+  const pgBootstrapAdds = parseAlterAddColumns(engineSrc);
+  for (const column of ['private_queue_owner_job_id', 'private_queue_owner_token', 'private_queue_lease_until']) {
+    expect(pgBootstrapAdds).toContainEqual({ table: 'minion_jobs', column });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────
+// #4657 class closure — the POSTGRES-blob half of the A2 static check.
+// The A2 test above parses PGLITE_SCHEMA_SQL only, and the Postgres e2e pin
+// (test/e2e/postgres-bootstrap.test.ts) is DATABASE_URL-gated — so a
+// Postgres-blob-only CREATE INDEX forward reference
+// (dream_verdicts.expires_at, #4657 — 4th recurrence of the
+// #2537/#2703/#4477 class) broke zero locally-runnable tests. This gate is
+// the locally-runnable Postgres half: every column referenced by a
+// CREATE INDEX in the embedded Postgres blob (SCHEMA_SQL, generated from
+// src/schema.sql) must be covered by CREATE-TABLE-presence-and-not-
+// migration-added, or by an ALTER/CREATE TABLE in the Postgres bootstrap
+// (src/core/postgres-engine/forward-reference-bootstrap.ts).
+//
+// Honest scope: CREATE INDEX column references only, on both schema blobs
+// (the PGLite half is the A2 test above). Forward references through
+// constraints, views, or trigger bodies are NOT parsed here — see the
+// "Schema-bootstrap coverage follow-ups" entry in TODOS.md.
+// ─────────────────────────────────────────────────────────────────
+
+const POSTGRES_INDEX_REF_EXEMPTIONS = new Set<string>([
+  // (empty — every current Postgres-blob CREATE INDEX forward reference has
+  // a bootstrap probe. Add `table.column` entries here ONLY with a rationale
+  // proving the reference cannot wedge a pre-existing brain.)
+]);
+
+test('every CREATE INDEX column in the Postgres SCHEMA_SQL blob is covered by CREATE TABLE or the Postgres bootstrap (#4657 class closure)', async () => {
+  const { readFileSync } = await import('fs');
+  const { resolve: resolvePath } = await import('path');
+  const { SCHEMA_SQL } = await import('../src/core/schema-embedded.generated.ts');
+  const { extractAddedColumnsFromMigrations } = await import('./helpers/extract-added-columns.ts');
+
+  const bootstrapPath = resolvePath(process.cwd(), POSTGRES_BOOTSTRAP_PATH);
+  const bootstrapSrc = readFileSync(bootstrapPath, 'utf-8');
+
+  const tableColumns = parseBaseTableColumns(SCHEMA_SQL);
+  const indexRefs = parseIndexColumnReferences(SCHEMA_SQL);
+  const bootstrapAdds = parseAlterAddColumns(bootstrapSrc);
+  // The bootstrap's inline `CREATE TABLE IF NOT EXISTS sources (...)` counts
+  // as coverage too (same treatment as the PGLite column-only check).
+  const bootstrapCreateTableCols = parseBaseTableColumns(bootstrapSrc);
+  const migrationAddedKeys = new Set(
+    extractAddedColumnsFromMigrations().map(a => `${a.table}.${a.column}`),
+  );
+
+  const basePredicate = buildIndexRefCoveragePredicate(tableColumns, bootstrapAdds, migrationAddedKeys);
+  const covered = (table: string, column: string): boolean => {
+    if (POSTGRES_INDEX_REF_EXEMPTIONS.has(`${table}.${column}`)) return true;
+    if (basePredicate(table, column)) return true;
+    // Bootstrap's inline CREATE TABLE counts ONLY for columns no migration
+    // also adds — a migration-added column proves pre-existing tables can
+    // lack it, and CREATE TABLE IF NOT EXISTS no-ops on those brains (the
+    // exact v121 mask, which would otherwise re-enter through this channel).
+    if (migrationAddedKeys.has(`${table}.${column}`)) return false;
+    const bootCols = bootstrapCreateTableCols.get(table);
+    return Boolean(bootCols && bootCols.has(column));
+  };
+
+  // Direct pin of the #4657 incident: migration-added, Postgres-blob-indexed,
+  // and now bootstrap-covered.
+  expect(migrationAddedKeys.has('dream_verdicts.expires_at')).toBe(true);
+  expect(indexRefs.some(r => r.table === 'dream_verdicts' && r.column === 'expires_at')).toBe(true);
+  expect(bootstrapAdds).toContainEqual({ table: 'dream_verdicts', column: 'expires_at' });
+  expect(covered('dream_verdicts', 'expires_at')).toBe(true);
+
+  // The contract: every Postgres-blob index column reference must be covered.
+  const uncovered: Array<{ table: string; column: string }> = [];
+  for (const ref of indexRefs) {
+    if (!covered(ref.table, ref.column)) uncovered.push(ref);
+  }
+
+  if (uncovered.length > 0) {
+    const list = [...new Set(uncovered.map(u => `  ${u.table}.${u.column}`))].join('\n');
+    throw new Error(
+      `The Postgres schema blob (src/schema.sql) has CREATE INDEX column reference(s) ` +
+      `that are not safely covered (in the CREATE TABLE body AND not migration-added, ` +
+      `or added by the Postgres forward-reference bootstrap):\n${list}\n\n` +
+      `A column that is BOTH in the blob's CREATE TABLE AND added by a migration is a ` +
+      `forward reference for pre-existing brains — CREATE TABLE IF NOT EXISTS no-ops on ` +
+      `them, so the blob's CREATE INDEX wedges initSchema before runMigrations can help ` +
+      `(the #4657 / v121 wedge class).\n` +
+      `Fix: add a probe + column-only ALTER in ` +
+      `src/core/postgres-engine/forward-reference-bootstrap.ts (the migration stays the ` +
+      `source of truth for backfill/constraints/indexes), or add an exemption with a ` +
+      `rationale to POSTGRES_INDEX_REF_EXEMPTIONS.`,
+    );
+  }
+}, 30000);
+
+test('postgres bootstrap carries the dream_verdicts.expires_at probe + ALTER (#4657 guard symmetry)', async () => {
+  // Local half of the #4657 pin (the e2e pre-v143 convergence case is the
+  // DATABASE_URL-gated live half). Deleting the bootstrap block must break
+  // a locally-runnable test.
+  const { readFileSync } = await import('fs');
+  const { resolve: resolvePath } = await import('path');
+  const bootstrapPath = resolvePath(process.cwd(), POSTGRES_BOOTSTRAP_PATH);
+  const normalized = readFileSync(bootstrapPath, 'utf-8').replace(/\s+/g, ' ');
+  expect(normalized).toContain('dream_verdicts_expires_at_exists');
+  expect(normalized).toContain('ALTER TABLE dream_verdicts ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;');
+  // The DEFAULT must be a SEPARATE statement (a one-statement ADD COLUMN
+  // DEFAULT would fast-default EXISTING rows and destroy v143's
+  // judged_at-derived backfill).
+  expect(normalized).toContain("ALTER TABLE dream_verdicts ALTER COLUMN expires_at SET DEFAULT (now() + interval '30 days');");
+  // Pin the WIRING, not just the strings: the flag must gate the early
+  // return AND the ALTER block. A regression that keeps both strings but
+  // drops the conjunction (or gates the ALTER on the wrong flag) would
+  // otherwise stay green locally and only fail on the DATABASE_URL lane.
+  expect(normalized).toContain('&& !needsDreamVerdictsExpiresAt');
+  expect(normalized).toContain('if (needsDreamVerdictsExpiresAt)');
 });
 
 test('planted-bug: simulated unprovided column produces a clear failure message', async () => {

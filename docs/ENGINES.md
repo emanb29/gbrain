@@ -4,7 +4,7 @@
 
 Every GBrain operation goes through `BrainEngine`. The engine is the contract between "what the brain can do" and "how it's stored." Swap the engine, keep everything else.
 
-v0 shipped `PostgresEngine` backed by Supabase. v0.7 adds `PGLiteEngine` -- embedded Postgres 17.5 via WASM (@electric-sql/pglite), zero-config default. The interface is designed so a `DuckDBEngine`, `TursoEngine`, or any custom backend could slot in without touching the CLI, MCP server, skills, or any consumer code.
+Two engines ship today: `PGLiteEngine` — embedded Postgres via WASM (@electric-sql/pglite), the zero-config default — and `PostgresEngine`, backed by Supabase or any Postgres + pgvector. The interface is designed so a `DuckDBEngine`, `TursoEngine`, or any custom backend could slot in without touching the CLI, MCP server, skills, or any consumer code.
 
 ## Why this matters
 
@@ -12,7 +12,7 @@ Different users have different constraints:
 
 | User | Needs | Best engine |
 |------|-------|-------------|
-| Getting started | Zero-config, no accounts, no server | PGLiteEngine (default since v0.7) |
+| Getting started | Zero-config, no accounts, no server | PGLiteEngine (the default) |
 | Power user (you) | World-class search, 7K+ pages, zero-ops | PostgresEngine + Supabase |
 | Open source hacker | Single file, no server, git-friendly | PGLiteEngine |
 | Team/enterprise | Multi-user, RLS, audit trail | PostgresEngine + self-hosted |
@@ -23,78 +23,36 @@ The engine interface means we don't have to choose. PGLite is the zero-friction 
 
 ## The interface
 
-```typescript
-// src/core/engine.ts
+**The single source of truth is `export interface BrainEngine` in
+`src/core/engine.ts`.** It is large (100+ methods) and grows with every
+feature — do NOT work from any snapshot of it, including an old copy of
+this doc. Read the interface itself, and let
+`test/e2e/engine-parity.test.ts` + `test/pglite-engine.test.ts` tell you
+whether both engines agree.
 
-export interface BrainEngine {
-  // Lifecycle
-  connect(config: EngineConfig): Promise<void>;
-  disconnect(): Promise<void>;
-  initSchema(): Promise<void>;
-  transaction<T>(fn: (engine: BrainEngine) => Promise<T>): Promise<T>;
+The method families, to orient you before opening the file:
 
-  // Pages CRUD
-  getPage(slug: string): Promise<Page | null>;
-  putPage(slug: string, page: PageInput): Promise<Page>;
-  deletePage(slug: string): Promise<void>;
-  listPages(filters: PageFilters): Promise<Page[]>;
-
-  // Search
-  searchKeyword(query: string, opts?: SearchOpts): Promise<SearchResult[]>;
-  searchVector(embedding: Float32Array, opts?: SearchOpts): Promise<SearchResult[]>;
-
-  // Chunks
-  upsertChunks(slug: string, chunks: ChunkInput[]): Promise<void>;
-  getChunks(slug: string): Promise<Chunk[]>;
-
-  // Links
-  addLink(from: string, to: string, context?: string, linkType?: string): Promise<void>;
-  removeLink(from: string, to: string): Promise<void>;
-  getLinks(slug: string): Promise<Link[]>;
-  getBacklinks(slug: string): Promise<Link[]>;
-  traverseGraph(slug: string, depth?: number): Promise<GraphNode[]>;
-
-  // Tags
-  addTag(slug: string, tag: string): Promise<void>;
-  removeTag(slug: string, tag: string): Promise<void>;
-  getTags(slug: string): Promise<string[]>;
-
-  // Timeline
-  addTimelineEntry(slug: string, entry: TimelineInput): Promise<void>;
-  getTimeline(slug: string, opts?: TimelineOpts): Promise<TimelineEntry[]>;
-
-  // Raw data
-  putRawData(slug: string, source: string, data: object): Promise<void>;
-  getRawData(slug: string, source?: string): Promise<RawData[]>;
-
-  // Versions
-  createVersion(slug: string): Promise<PageVersion>;
-  getVersions(slug: string): Promise<PageVersion[]>;
-  revertToVersion(slug: string, versionId: number): Promise<void>;
-
-  // Stats + health
-  getStats(): Promise<BrainStats>;
-  getHealth(): Promise<BrainHealth>;
-
-  // Ingest log
-  logIngest(entry: IngestLogInput): Promise<void>;
-  getIngestLog(opts?: IngestLogOpts): Promise<IngestLogEntry[]>;
-
-  // Config
-  getConfig(key: string): Promise<string | null>;
-  setConfig(key: string, value: string): Promise<void>;
-
-  // Migration + advanced (added v0.7)
-  runMigration(sql: string): Promise<void>;
-  getChunksWithEmbeddings(slug: string): Promise<ChunkWithEmbedding[]>;
-}
-```
+- **Lifecycle + identity** — `connect` / `disconnect` / `reconnect`,
+  `initSchema`, `transaction`, `withReservedConnection`, and the `kind`
+  discriminator (`'pglite' | 'postgres'`) for the rare engine-specific branch.
+- **Pages CRUD** — `getPage`, `putPage`, `deletePage`, `listPages`, slug
+  resolution.
+- **Search** — `searchKeyword`, `searchVector`, chunk-level variants, takes
+  search (keyword + vector), and `relationalFanout` (the typed-edge recall
+  arm).
+- **Chunks + embeddings** — upsert/get, embedding-bearing variants.
+- **Graph** — links (single + batch writers), backlinks, `traverseGraph`,
+  `traversePaths`.
+- **Tags, timeline (single + batch), raw data, versions.**
+- **Takes / facts / eval / salience** — the epistemological layer and the
+  instruments over it.
+- **Stats, health, ingest log, config, migrations.**
 
 ### Key design choices
 
 **Slug-based API, not ID-based.** Every method takes slugs, not numeric IDs. The engine resolves slugs to IDs internally. This keeps the interface portable... slugs are strings, IDs are database-specific.
 
-**Embedding is NOT in the engine.** The engine stores embeddings and searches by vector, but it doesn't generate embeddings. `src/core/embedding.ts` handles that. This is intentional: embedding is an external API call (OpenAI), not a storage concern. All engines share the same embedding service.
+**Embedding is NOT in the engine.** The engine stores embeddings and searches by vector, but it doesn't generate embeddings. `src/core/embedding.ts` handles that (a thin delegation to the provider-agnostic AI gateway in `src/core/ai/gateway.ts`). This is intentional: embedding is an external API call (OpenAI, Voyage, a local Ollama — whichever provider you configured), not a storage concern. All engines share the same embedding service.
 
 **Chunking is NOT in the engine.** Same logic. `src/core/chunkers/` handles chunking. The engine stores and retrieves chunks. All engines share the same chunkers.
 
@@ -131,7 +89,7 @@ export interface BrainEngine {
 
 RRF fusion, multi-query expansion, and 4-layer dedup are engine-agnostic. They operate on `SearchResult[]` arrays. Only the raw keyword and vector searches are engine-specific.
 
-## PostgresEngine (v0, ships)
+## PostgresEngine
 
 **Dependencies:** `postgres` (porsager/postgres), `pgvector`
 
@@ -144,21 +102,106 @@ RRF fusion, multi-query expansion, and 4-layer dedup are engine-agnostic. They o
 - JSONB for frontmatter with GIN index
 - Connection pooling via Supabase Supavisor (port 6543)
 
-**Hosting:** Supabase Pro ($25/mo). Zero-ops. Managed Postgres with pgvector built in.
+**Hosting:** Supabase Pro ($25/mo, zero-ops, pgvector built in) is the managed path; self-hosted Postgres + pgvector (Docker or Homebrew — see the "Local Postgres" section below) works the same.
 
-**Why not self-hosted for v0:** The brain should be infrastructure agents use, not something you maintain. Self-hosted Postgres with Docker is a welcome community PR, but v0 optimizes for zero ops.
+### Opt-in RLS source-scope binding (`GBRAIN_RLS_SCOPE_BINDING`)
 
-## PGLiteEngine (v0.7, ships)
+Defense-in-depth layer for Postgres deployments that want the database itself
+to enforce source isolation, in addition to the mandatory app-layer filters
+(`sourceScopeOpts` — layer 1, always on).
 
-**Dependencies:** `@electric-sql/pglite` (v0.4.4+)
+**Mechanism.** With `GBRAIN_RLS_SCOPE_BINDING=1` (or `true`), the engine's
+source-scoped read methods wrap their queries in a transaction that first runs
+`SELECT set_config('app.scopes', $1, true)` — the value is a bound parameter
+(federated `sourceIds` CSV > scalar `sourceId` > `'*'` for unscoped internal
+reads), transaction-local (equivalent to `SET LOCAL`, which itself can't take
+bound params). An RLS policy can then filter rows by
+`current_setting('app.scopes', true)`.
 
-**What it is:** Embedded Postgres 17.5 compiled to WASM via ElectricSQL's PGLite. Runs in-process, no server, no Docker, no accounts. Same SQL as PostgresEngine -- not a separate dialect. All 37 BrainEngine methods implemented.
+**Default off.** With the env var unset, reads call through on the shared pool
+with no per-read transaction and no pool-slot hold (the search methods keep
+their own transaction for `SET LOCAL statement_timeout`).
+
+**Enabling it** (operator-managed SQL; gbrain ships no DDL for this):
+
+```sql
+ALTER TABLE pages ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pages_scope_filter ON pages
+  USING (current_setting('app.scopes', true) = '*'
+         OR source_id = ANY(string_to_array(current_setting('app.scopes', true), ',')));
+
+-- Required: connections that don't run through the scoped read helper
+-- (admin, autopilot, cycle, writes) must default to unscoped, or they
+-- see zero rows once the policy exists:
+ALTER ROLE <runtime-role> SET app.scopes = '*';
+
+-- If the runtime role OWNS the table, RLS is skipped for it unless forced:
+ALTER TABLE pages FORCE ROW LEVEL SECURITY;
+```
+
+Safe to enable in either order: the env var without a policy is a no-op
+setting; a policy without the env var is enforced only via the role default.
+
+**Honest caveat:** only read paths routed through the scoped helper carry a
+per-request scope binding — unwrapped paths (writes, admin/maintenance reads)
+run under the role default and are not backstopped per caller. This is layer 2;
+the app-layer source filters remain layer 1 and stay mandatory. Behavioral pins
+live in `test/postgres-engine-rls-scope.test.ts`.
+
+## Local Postgres
+
+Self-hosted Postgres + pgvector gives you the PostgresEngine without a Supabase
+account. Two paths:
+
+**Homebrew (macOS)**:
+
+```bash
+brew install postgresql@17
+brew services start postgresql@17
+createdb gbrain
+cd /tmp && git clone --branch v0.8.0 https://github.com/pgvector/pgvector.git
+cd pgvector && make && make install
+psql gbrain -c "CREATE EXTENSION IF NOT EXISTS vector;"
+gbrain init --url postgresql://localhost:5432/gbrain
+gbrain doctor
+```
+
+`gbrain init --url <conn>` writes the config file and runs the schema setup in
+one step. To point an EXISTING brain config at a different database without
+re-initializing, use `gbrain config set database_url <conn>` — it routes to the
+file plane (`~/.gbrain/config.json`), infers `engine: postgres`, and works even
+when the current database is unreachable.
+
+**Ladder-driven (harness installs)** — `gbrain init --prefer-postgres` probes
+for a usable Postgres before falling back to PGLite: an env URL, Supabase
+Management-API discovery (`SUPABASE_ACCESS_TOKEN` + `SUPABASE_DB_PASSWORD`), a
+local server (only when `PGHOST`/`PGPORT`/`PGUSER`/`PGPASSWORD` are set or
+`--local-postgres` is passed; `CREATE DATABASE gbrain` needs explicit
+`--allow-create-db`), or — with explicit `--allow-docker` — gbrain's own
+container `gbrain-postgres` (image `pgvector/pgvector:pg16`, loopback-only
+host port 5434, data on the named `gbrain-pgdata` volume,
+`--restart unless-stopped`). The ladder REFUSES over an already-configured
+brain (re-runs during an outage must never let the PGLite floor overwrite a
+healthy Postgres config — that lane is `gbrain db-repair`), and a bare
+`DATABASE_URL` is adopted only when the target is already a gbrain brain or
+holds no tables at all (`GBRAIN_DATABASE_URL` is always stated intent).
+gbrain starts and reuses that container but never stops or removes it; an
+existing container is reused with its REAL credentials recovered via
+`docker inspect`, never a freshly generated password — and never reused when
+its database already holds a brain this home's config doesn't record.
+Details in INSTALL_FOR_AGENTS.md ("Engine preference for harness installs").
+
+## PGLiteEngine
+
+**Dependencies:** `@electric-sql/pglite`
+
+**What it is:** Embedded Postgres compiled to WASM via ElectricSQL's PGLite. Runs in-process, no server, no Docker, no accounts. Same SQL as PostgresEngine -- not a separate dialect. Implements the full `BrainEngine` interface; `test/e2e/engine-parity.test.ts` pins that the two engines move in lockstep.
 
 **PGLite-specific details:**
 - Uses `pglite-schema.ts` for DDL (pgvector extension, pg_trgm, triggers, indexes)
 - Parameterized queries throughout (shared utilities in `src/core/utils.ts`)
-- `hybridSearch` keyword-only fallback when `OPENAI_API_KEY` is not set
-- Data stored at `~/.gbrain/brain.db` (configurable)
+- `hybridSearch` keyword-only fallback when no embedding provider key is configured
+- Data stored at `~/.gbrain/brain.pglite` (configurable)
 - pgvector HNSW index for cosine similarity vector search (same as Postgres)
 - tsvector + ts_rank for full-text search (same as Postgres)
 - pg_trgm for fuzzy slug resolution (same as Postgres)
@@ -174,14 +217,206 @@ RRF fusion, multi-query expansion, and 4-layer dedup are engine-agnostic. They o
 | Concurrency | Single process | Connection pooling |
 | Backups | Manual (file copy) | Managed by Supabase |
 
-**Migration:** `gbrain migrate --to supabase` exports everything (pages, chunks, embeddings, links, tags, timeline) and imports into Supabase. `gbrain migrate --to pglite` goes the other direction. Bidirectional, lossless.
+**Migration:** `gbrain migrate --to supabase` exports everything (pages, chunks, embeddings, links, tags, timeline, facts) and imports into Supabase. Config rows copy in full minus the engine-local denylist (`MIGRATE_CONFIG_ENGINE_LOCAL_KEYS`: the target-owned `engine`/`version` connection + schema ledger and the physical embedding-column registry keys); skipped keys are printed, never silent, and the run ends with a per-table copied-count summary. `gbrain migrate --to pglite` goes the other direction. Bidirectional, lossless.
 
-## JSONB writes: never double-encode (the #2339 trap)
+The migration and the autopilot daemon do not race: `migrate --to` claims a
+cooperative pause marker before touching the target. The marker doubles as a
+migration mutex — a second concurrent migrate refuses to run, and a marker
+that cannot be written refuses the migration outright. Background job workers
+stop picking up new work while it is parked, and the migration waits for
+in-flight sync/embed/cycle work and running jobs to actually drain (watching
+the DB lock table, capped by `GBRAIN_MIGRATE_QUIESCE_SECONDS` — default 300;
+`0` skips the wait). Cleanup registers the moment the claim lands, so the
+marker is released on failure and on catchable signals; a marker orphaned by
+an uncleanly killed run is adopted by a later migrate only after a
+pid-liveness check (a live migrate's marker is never stolen), and the daemon
+clears an orphan whose owning process died on its next poll. `gbrain
+autopilot --status` reports `paused` (exit 1) while the marker is parked and
+prints the marker path; on a host with no daemon running to self-heal,
+remove an orphan by hand only after confirming the pid it names is dead.
+After a clean flip the daemon detects the engine change on its next
+tick and relaunches onto the new engine, and the migration warns if an
+exported connection-string env var would override the new config.
+
+### Troubleshooting: startup abort (`RuntimeError: Aborted()`)
+
+**Symptom:** every PGLite-touching command dies at startup with
+`PGLite failed to initialize its WASM runtime … Aborted(). Build with
+-sASSERTIONS for more info.` — commonly first seen right after a macOS
+upgrade.
+
+**Real root cause:** corrupt WAL/checkpoint state in the data dir after an
+unclean shutdown (the OS-upgrade reboot kills gbrain mid-write and tears the
+write-ahead log; every subsequent open fails WAL replay inside WASM and
+Emscripten surfaces only the opaque abort). It is **not** a macOS/WASM
+incompatibility — the same signature reproduces across macOS versions and on
+Linux, and rebuilding the data dir on the same OS fixes it. No pglite or Bun
+version bump changes it.
+
+**Recovery ladder** (top rung first):
+
+1. **Auto-repair (default).** `PGLiteEngine.connect()` detects the abort,
+   backs up `pg_wal/` + `pg_control` into a sibling
+   `<dataDir>.wal-repair-backup-<ts>/` dir, resets the WAL in place
+   (pg_resetwal semantics — data files preserved; transactions not
+   checkpointed before the corruption may be lost), and retries once. On
+   success it prints a loud stderr notice naming the backup and recommending
+   `gbrain doctor`. Safety bounds: repair only runs under a cleanly-acquired
+   data-dir lock (never after reaping another process's lock), skips for a
+   cooldown window after a failed attempt
+   (`GBRAIN_PGLITE_WAL_REPAIR_COOLDOWN_SECONDS`, default 3600), reuses one
+   backup per corruption episode (newest 3 episodes retained), and restores
+   the original files if the retry still fails. Kill-switch:
+   `GBRAIN_PGLITE_WAL_REPAIR=off`.
+2. **Manual repair.** `gbrain pglite-repair --dry-run` diagnoses the data dir
+   (read-only); `gbrain pglite-repair --yes` runs the same in-place WAL reset
+   deliberately. Refuses when another gbrain process holds the brain (a live
+   `gbrain serve` is named explicitly) and never force-removes `.gbrain-lock`.
+3. **Rebuild.** `gbrain reinit-pglite` (embedding model/dimensions default
+   from your config) wipes and re-creates the brain from your brain repo, or
+   manually: back up `~/.gbrain`, move `brain.pglite` aside,
+   `gbrain init --pglite`, re-add sources, `gbrain sync`, `gbrain embed`.
+   Required for *catalog* corruption (58P01 / pgvector load failure) — WAL
+   repair cannot fix that class.
+4. **Switch engines.** `gbrain init --supabase`, or native Postgres +
+   pgvector — see the "Local Postgres" section above for the full recipe
+   (Homebrew or the `gbrain init --prefer-postgres` ladder).
+
+`gbrain doctor` runs a `pglite_data_dir` check whenever a PGLite brain fails
+to connect: it diagnoses the dir from disk, names the repair command, reports
+retained repair backups, and escalates when repairs keep recurring (that
+means the unclean-shutdown genesis is still active — see the ladder's rung 4).
+
+## Engine detection and access repair
+
+Two engine-free commands answer "which engine is this brain on?" and "why can't
+I reach it, and what fixes it?" — both work with the database down, which is the
+point. They anchor the runtime availability loop: classified failure →
+`GBRAIN_DB_ACCESS <reason>` marker → the bundled `skills/db-repair/` skill →
+`gbrain db-repair`.
+
+### `gbrain engine status [--json] [--probe] [--brain <id>]`
+
+Reports (JSON `schema_version: 1`): the effective engine vs the config-file
+engine (they can differ under a transient env URL), `db_url_source`, an
+env-shadow note when a cwd-.env `DATABASE_URL` is being excluded by the
+cwd-.env guard (gbrain never adopts a `DATABASE_URL` that Bun auto-loaded
+from the working directory's `.env`; with the precedence note when both `GBRAIN_DATABASE_URL` and
+`DATABASE_URL` are set), redacted URLs only, and — on Postgres — a
+zero-round-trip pooler block (Supabase pooler detection, prepared-statement
+resolution, pool sizes, direct/session-pooler derivability). `--brain <id>`
+resolves a mounted brain and reports the MOUNT's engine and URL source, never
+the host's.
+
+`--probe` attempts exactly ONE bounded connect + `SELECT 1` (the driver's
+built-in connect timeout — never a custom race, so a network blackhole can't
+hang the command). On PGLite the probe is lock-aware: a live `gbrain serve`
+holding the single-writer data-dir lock reports `locked_by_serve`
+(healthy-with-note) instead of hanging ~30 seconds and misreporting a healthy
+brain as broken. A failed probe returns a classified diagnosis (reason +
+remediation), not a raw error.
+
+### `gbrain db-repair [--yes] [--apply-rewrites] [--json] [--force] [--undo-last-rewrite] [--dry-run]`
+
+Engine-free Postgres-access repair, the sibling of `gbrain pglite-repair`
+(which owns the PGLite WAL/data-dir lane — db-repair redirects PGLite brains
+there). The default invocation is DIAGNOSE-ONLY and mutates nothing
+(`--dry-run` is an explicit alias). Consent is tiered and flag-gated, never
+TTY-dependent:
+
+| Tier | What's in it | Applied when |
+|---|---|---|
+| auto | bounded reconnects/re-probes, pending migrations, `CREATE EXTENSION vector`, `docker start` of gbrain's own `gbrain-postgres` container | `--yes` |
+| rewrite | config-file `database_url` rewrites (transaction-pooler form, session pooler, `?sslmode=require`) — the intended change prints BEFORE applying, every rewrite is receipted and undo-able via `--undo-last-rewrite` | `--yes --apply-rewrites` only |
+| manual | credentials, paused-project, env recipes — the exact recipe is printed, never applied | never |
+
+Guard rails: the prober uses exactly ONE connection (diagnosing pool exhaustion
+with a 10-connection pool would worsen the outage); every rewrite candidate is
+connect-probed before persisting; fix targets derive only from the CURRENT
+config URL, never from error text; rewrites have a 24h per-(reason, action)
+cooldown (`--force` bypasses, receipted) while auto-tier fixes are never
+cooldown-blocked; an advisory lockfile prevents concurrent double-rewrites; a
+healthy probe exits 0 "nothing to fix" (so a forged marker in page content leads
+to a no-op). Refusals: thin-client configs (no local DB to repair), non-host
+mount resolutions (a mount outage must never rewrite host config), and PGLite
+brains (→ `gbrain pglite-repair`).
+
+Receipts land in `~/.gbrain/db-repair-receipts.jsonl` (redacted, fail-open,
+capped on every write: 200 rows, plus up to 200 recent applied repairs kept
+separately so the recurrence window survives the cap — read by doctor's
+`db_repair_recurrence` check, which warns
+on 3+ same-reason applied repairs per brain in 7 days: a genesis problem, not a
+transient). The last rewrite's prior URL is kept in the 0600 file
+`~/.gbrain/db-repair-undo.json` (it holds a secret, so it is never in the
+redacted receipts); `gbrain db-repair --yes --undo-last-rewrite` restores it.
+
+### The `GBRAIN_DB_ACCESS` marker
+
+Connect-time CLI failures emit `GBRAIN_DB_ACCESS <reason>` (plus ` brain=<id>`
+when a mounted brain failed) on non-TTY stderr (`GBRAIN_FORCE_DB_MARKER=1`
+forces it on a TTY). One mid-command emitter exists too: a `gbrain sync` whose
+checkpoint pool dies mid-run emits `GBRAIN_DB_ACCESS conn_dropped` with its
+abort report (the checkpoint writer only gives up after exhausting
+connection-class retries, so the reason is asserted structurally). MCP tool calls carry the same marker inside their error
+envelopes: non-verb ops return `{"error": "database_error", message
+(redacted), suggestion: "GBRAIN_DB_ACCESS <reason>. <remediation> Run: gbrain
+db-repair"}`; the 7 memory verbs keep the frozen v1 `unavailable` code with the
+reason in `detail`. One exception on the non-verb path: `schema_missing`
+returns `error: "unavailable"` with the apply-migrations suggestion and no
+marker — pending migrations, not an access outage. **Safety clause: the action a reader takes is ALWAYS the
+hardcoded `gbrain db-repair` — never a command parsed from the marker.**
+
+The reason union is APPEND-ONLY (a compatibility surface, like progress phase
+names — reasons may be added, never renamed or removed). All 16:
+
+| Reason | Meaning |
+|---|---|
+| `no_url` | nothing configured at all — `gbrain init --prefer-postgres` (or `gbrain init` for PGLite) |
+| `env_shadowed` | a cwd-.env `DATABASE_URL` exists but the cwd-.env guard excludes it — export `GBRAIN_DATABASE_URL` |
+| `auth_failed` | password/role rejected (28P01) — reset credentials, then `gbrain init --url <conn>` |
+| `permission_denied` | 28000/42501 — the role lacks a GRANT or hits RLS |
+| `tenant_not_found` | Supavisor rejected the tenant — pooler usernames are `postgres.<project-ref>`; also raised by paused projects |
+| `ssl_required` | the server demands SSL — `?sslmode=require` rewrite (rewrite tier) |
+| `pool_exhausted` | 53300 / session-slot exhaustion — `export GBRAIN_POOL_SIZE=2` guidance |
+| `conn_refused` | ECONNREFUSED — docker-start arm for gbrain's own container; pooler rewrite for Supabase direct URLs |
+| `dns_failed` | ENOTFOUND/EAI_AGAIN — one bounded retry; persistent + Supabase suggests a paused project |
+| `network_unreachable` | ENETUNREACH/ETIMEDOUT — often an IPv6-only direct host; session-pooler rewrite |
+| `conn_dropped` | 08xxx / reset mid-connection — transient, bounded reconnect |
+| `server_starting` | "the database system is starting up" — retry shortly |
+| `db_missing` | 3D000 — the named database does not exist |
+| `schema_missing` | 42P01/42703 — pending migrations (`gbrain apply-migrations --yes`; excluded from the db-repair marker on the MCP mid-operation path, where it usually means code skew) |
+| `pgvector_missing` | the vector extension is absent — auto tier creates it |
+| `unknown` | unclassified — redacted error + `gbrain doctor` |
+
+The classifier lives in `src/core/pg-access-classify.ts`; remediation copy has
+exactly one home (that module) — db-repair, doctor, and MCP dispatch all render
+its `remediation`, and skills reference the command rather than duplicating
+recipe text.
+
+### Degraded-mode serve
+
+When Postgres is unreachable at `gbrain serve` STARTUP, serve does not die:
+it boots on a lazy-reconnect engine, each tool call attempts a single reconnect
+(minimum ~5s between real attempts — no connect storms), and until one succeeds
+tool calls return the classified envelopes above. The call that triggers the
+successful reconnect gets a retry-once error rather than a result
+(`GBRAIN_RECOVERED_RETRY` — "retry this call"; its source scope was resolved
+before recovery); every call after it gets full service, and MCP
+`tools/list_changed` tells clients that handshook during degraded mode to
+refresh their catalog. Structured
+`[gbrain-serve] DEGRADED:` / `[gbrain-serve] RECOVERED:` lines land on stderr
+for harness-log forensics. Kill switch: `GBRAIN_SERVE_DEGRADED=0` (or `false`)
+restores die-on-startup. Scope: Postgres startup failures only — PGLite startup failures
+keep die-on-startup (that lane's repair is `gbrain pglite-repair`), and
+mid-session outages ride the engine's own reconnect plus the per-call
+classified envelopes.
+
+## JSONB writes: never double-encode
 
 Writing a JS value into a `jsonb` column has exactly two correct forms. Get this
 wrong and the write succeeds on PGLite but stores a **jsonb string scalar** on
 real Postgres — `col ->> 'k'` returns NULL, `jsonb_array_elements` throws, and a
-`jsonb_typeof = 'array'` CHECK rejects the row (this aborted every sync in #2339).
+`jsonb_typeof = 'array'` CHECK rejects the row (which aborts the sync that wrote it).
 
 | Form | Verdict |
 |---|---|
@@ -196,7 +431,7 @@ real Postgres — `col ->> 'k'` returns NULL, `jsonb_array_elements` throws, and
 cast then wraps that already-JSON string into a jsonb scalar string instead of
 parsing it. Casting through `$N::text::jsonb` forces a text→jsonb parse.
 **PGLite's `db.query` parses text→jsonb natively, so it hides the bug** — which is
-why a regression only shows up on Postgres (and why the parity test must run there).
+why the bug only shows up on Postgres (and why the parity test must run there).
 
 **Two CI guards enforce this, both wired into `scripts/check-jsonb-pattern.sh`:**
 - the template-tag grep (`${JSON.stringify(x)}::jsonb`), and
@@ -214,16 +449,22 @@ and assert `jsonb_typeof` — the assertion PGLite cannot make.
 1. Create `src/core/<name>-engine.ts` implementing `BrainEngine`
 2. Add to engine factory in `src/core/engine-factory.ts`:
    ```typescript
-   export function createEngine(type: string): BrainEngine {
-     switch (type) {
-       case 'pglite': return new PGLiteEngine();
-       case 'postgres': return new PostgresEngine();
-       case 'myengine': return new MyEngine();
-       default: throw new Error(`Unknown engine: ${type}`);
+   export async function createEngine(config: EngineConfig): Promise<BrainEngine> {
+     switch (config.engine || 'postgres') {
+       case 'pglite': {
+         const { PGLiteEngine } = await import('./pglite-engine.ts');
+         return new PGLiteEngine();
+       }
+       case 'myengine': {
+         const { MyEngine } = await import('./my-engine.ts');
+         return new MyEngine();
+       }
+       // ...
      }
    }
    ```
-   The factory uses dynamic imports so engines are only loaded when selected.
+   The factory uses dynamic imports so an engine's dependencies (e.g. the
+   PGLite WASM blob) are only loaded when that engine is selected.
 3. Store engine type in `~/.gbrain/config.json`: `{ "engine": "myengine", ... }`
 4. Add tests. The test suite should be engine-agnostic where possible... same test cases, different engine constructor.
 5. Document in this file + add a design doc in `docs/`
@@ -254,7 +495,7 @@ Every method in `BrainEngine`. The full interface. No optional methods, no featu
 | JSONB queries | GIN index | GIN index | Identical |
 | Concurrent access | Connection pooling | Single process | PGLite limitation |
 | Hosting | Supabase, self-hosted, Docker | Local file | |
-| Migration methods | runMigration, getChunksWithEmbeddings | Same | Added v0.7 |
+| Migration methods | runMigration, getChunksWithEmbeddings | Same | Identical |
 
 ## Future engine ideas
 
@@ -264,4 +505,4 @@ Every method in `BrainEngine`. The full interface. No optional methods, no featu
 
 **Custom/Remote.** The interface is clean enough that someone could build an engine backed by any storage: Firestore, DynamoDB, a REST API, even a flat file system. The interface doesn't assume SQL.
 
-Note: The original SQLite engine plan (`docs/SQLITE_ENGINE.md`) was superseded by PGLite. PGLite uses the same SQL as Postgres, eliminating the need for a separate SQLite dialect with FTS5/sqlite-vss translation.
+Note: there is no SQLite engine. PGLite uses the same SQL as Postgres, so no separate SQLite dialect with FTS5/sqlite-vss translation is needed.
