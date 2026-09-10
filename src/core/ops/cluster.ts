@@ -8,9 +8,10 @@
  * '../operations.ts' here (cycle).
  */
 
-import type { Operation } from './contract.ts';
+import { OperationError, type Operation } from './contract.ts';
 import { sourceScopeOpts } from './context.ts';
 import { clampSearchLimit } from '../engine.ts';
+import type { PageType } from '../types.ts';
 import {
   DEFAULT_CLUSTER_THRESHOLD,
   DEFAULT_MIN_CLUSTER_SIZE,
