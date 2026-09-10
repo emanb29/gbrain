@@ -18,6 +18,7 @@ import { loadConfig } from '../core/config.ts';
 import { slog, serr } from '../core/console-prefix.ts';
 import { filterOutEmbedSkipped } from '../core/embed-skip.ts';
 import { runSlidingPool } from '../core/worker-pool.ts';
+import { resolvePoolSize } from '../core/db.ts';
 import { isAborted, anySignal, AbortError } from '../core/abort-check.ts';
 import { type DbPacer, createDbPacer, createNoopPacer, observed } from '../core/db-pacer.ts';
 import {
@@ -115,6 +116,34 @@ function noteEmbedQuarantineFailure(key: string, slug: string): void {
   if (failures === embedQuarantineThreshold()) {
     serr(`\n  [embed] ${slug}: ${failures} consecutive failed attempt(s) — quarantined for the rest of this process`);
   }
+}
+
+/**
+ * Worker count for the embed drains (--all and --stale).
+ *
+ * Starts from GBRAIN_EMBED_CONCURRENCY (default 20), lowered to the pacer's
+ * cap on paced runs — only ever LOWERED, never raised above an operator's
+ * env cap (Codex P2).
+ *
+ * Then capped to the DB pool, leaving one connection free for the
+ * single-flight lock heartbeat. With more workers than pool connections the
+ * drain deadlocks: it embeds a few pages, then makes no further embedding or
+ * DB progress until the #4599 stall watchdog kills it. The default of 20
+ * workers exceeds the default Postgres pool of 10, so an out-of-the-box
+ * `embed --stale` wedged every night. Measured against a live Supabase brain
+ * (242 pages, `embed --all`): 20 workers / pool 10 stalled at 225/242;
+ * 10/10, 6/10 and 4/10 each finished cleanly; 20 workers / pool 25 finished
+ * in 9s. Raise GBRAIN_POOL_SIZE alongside GBRAIN_EMBED_CONCURRENCY to get more
+ * parallelism.
+ */
+export function resolveEmbedConcurrency(
+  paceMaxConcurrency?: number,
+  poolSize: number = resolvePoolSize(),
+): number {
+  const requested = parseInt(process.env.GBRAIN_EMBED_CONCURRENCY || '20', 10);
+  const base = Number.isFinite(requested) && requested > 0 ? requested : 20;
+  const paced = paceMaxConcurrency ? Math.min(base, paceMaxConcurrency) : base;
+  return Math.min(paced, Math.max(1, poolSize - 1));
 }
 export interface EmbedOpts {
   /** Embed ALL pages (every chunk). */
@@ -1212,12 +1241,9 @@ async function embedAll(
   // avoids overwhelming postgres connection pools. Users can tune via
   // GBRAIN_EMBED_CONCURRENCY env var based on their tier/infra.
   // Paced runs lower this to the resolved cap (the real lever vs pooler-slot
-  // starvation); unpaced keeps the env/default 20. Codex P2: only ever LOWER —
-  // never raise above an operator's existing env cap.
-  const BASE_CONCURRENCY = parseInt(process.env.GBRAIN_EMBED_CONCURRENCY || '20', 10);
-  const CONCURRENCY = staleOpts?.paceMaxConcurrency
-    ? Math.min(BASE_CONCURRENCY, staleOpts.paceMaxConcurrency)
-    : BASE_CONCURRENCY;
+  // starvation). Both are further capped to the DB pool — see
+  // resolveEmbedConcurrency.
+  const CONCURRENCY = resolveEmbedConcurrency(staleOpts?.paceMaxConcurrency);
 
   async function embedOnePage(page: typeof pages[number]) {
     // #1737: bail before doing any work for this page if the run was aborted.
@@ -1758,12 +1784,9 @@ async function embedAllStale(
   // v0.41.18.0 (A13): --batch-size N CLI flag overrides hardcoded 2000 default.
   const PAGE_SIZE = staleOpts?.batchSize ?? 2000;
   // Paced runs lower concurrency to the resolved cap (E-1: worker count IS the
-  // lever on this single pool, no separate permit). Codex P2: pacing only ever
-  // LOWERS concurrency — never raise above an operator's existing env cap.
-  const BASE_CONCURRENCY = parseInt(process.env.GBRAIN_EMBED_CONCURRENCY || '20', 10);
-  const CONCURRENCY = staleOpts?.paceMaxConcurrency
-    ? Math.min(BASE_CONCURRENCY, staleOpts.paceMaxConcurrency)
-    : BASE_CONCURRENCY;
+  // lever on this single pool, no separate permit), and every run is capped to
+  // the DB pool — see resolveEmbedConcurrency.
+  const CONCURRENCY = resolveEmbedConcurrency(staleOpts?.paceMaxConcurrency);
   const pacer = staleOpts?.pacer ?? createNoopPacer();
 
   // D3 + D3a + D8: wall-clock budget. 30 min default; env override.
