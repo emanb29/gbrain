@@ -533,6 +533,20 @@ function printHuman(report: CycleReport) {
         console.log(`      ✗ ${source ?? concept ?? '?'}: ${error ?? 'unknown error'}`);
       }
     }
+    // A phase that warned or failed says how many warnings it collected
+    // ("(6 warning(s))") but not what they were, so an unattended cron log
+    // could never say why a phase degraded. Print the first few, truncated.
+    const warnings = Array.isArray(details?.warnings) ? details.warnings : [];
+    if ((p.status === 'warn' || p.status === 'fail') && warnings.length > 0) {
+      const MAX_WARNING_LINES = 5;
+      for (const w of warnings.slice(0, MAX_WARNING_LINES)) {
+        const text = String(w).replace(/\s+/g, ' ').trim();
+        console.log(`      ! ${text.length > 240 ? `${text.slice(0, 240)}…` : text}`);
+      }
+      if (warnings.length > MAX_WARNING_LINES) {
+        console.log(`      ! …and ${warnings.length - MAX_WARNING_LINES} more (run with --json for all)`);
+      }
+    }
     if (p.error) {
       const hint = p.error.hint ? ` (${p.error.hint})` : '';
       console.log(`      [${p.error.class}/${p.error.code}] ${p.error.message}${hint}`);
