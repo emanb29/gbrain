@@ -172,6 +172,14 @@ export type ProposeTakesExtractor = (input: {
   /** #4494: escalated cap for the one truncation retry (default
    *  PROPOSE_TAKES_RETRY_MAX_TOKENS; clamped to >= maxTokens). */
   retryMaxTokens?: number;
+  /**
+   * Wall-clock timeout per extractor call (default EXTRACTOR_CALL_TIMEOUT_MS).
+   * Configurable via dream.propose_takes.call_timeout_ms for the same reason
+   * as maxTokens: a slow thinking model can need longer than the default for
+   * one page, and a fixed timeout then fails every page. The phase clamps
+   * this to its remaining budget.
+   */
+  callTimeoutMs?: number;
 }) => Promise<ProposedTake[]>;
 
 export interface ProposeTakesOpts extends BasePhaseOpts {
@@ -329,8 +337,15 @@ export function extractExistingTakesForDedup(pageBody: string): Array<{
   return rows;
 }
 
-/** Per-call wall-clock timeout for the extractor LLM call. */
-const EXTRACTOR_CALL_TIMEOUT_MS = 90_000;
+/**
+ * Default per-call wall-clock timeout for the extractor LLM call. Overridable
+ * via `dream.propose_takes.call_timeout_ms` (floor EXTRACTOR_CALL_TIMEOUT_FLOOR_MS).
+ * DeepSeek-V4-Pro on Featherless was measured at 68s for a one-paragraph
+ * note and past 90s for a ~4K-character page, so on such models the default
+ * fails every non-trivial page.
+ */
+export const EXTRACTOR_CALL_TIMEOUT_MS = 90_000;
+export const EXTRACTOR_CALL_TIMEOUT_FLOOR_MS = 10_000;
 
 /**
  * #3763 — output caps for the extractor call. A stopReason 'length' response
@@ -392,11 +407,15 @@ export async function defaultExtractor(
   // Bound each call so one stalled provider socket can't pin the phase for the
   // full gateway default (GBRAIN_AI_CHAT_TIMEOUT_MS, 300s) x pageLimit. The
   // caller already catches per-page errors, logs a warning, and continues.
+  const callTimeoutMs = Math.max(
+    EXTRACTOR_CALL_TIMEOUT_FLOOR_MS,
+    Math.floor(input.callTimeoutMs ?? EXTRACTOR_CALL_TIMEOUT_MS),
+  );
   const call = (maxTokens: number) => gatewayChat({
     messages: [{ role: 'user', content: prompt }],
     ...(input.modelHint ? { model: input.modelHint } : {}),
     maxTokens,
-    abortSignal: AbortSignal.timeout(EXTRACTOR_CALL_TIMEOUT_MS),
+    abortSignal: AbortSignal.timeout(callTimeoutMs),
   });
   let result = await call(baseMaxTokens);
 
@@ -683,6 +702,7 @@ class ProposeTakesPhase extends BaseCyclePhase {
     // pages into a permanent truncate → retry → truncate → re-bill loop.
     let extractorMaxTokens = PROPOSE_TAKES_MAX_TOKENS;
     let extractorRetryMaxTokens = PROPOSE_TAKES_RETRY_MAX_TOKENS;
+    let extractorCallTimeoutMs = EXTRACTOR_CALL_TIMEOUT_MS;
     try {
       const readCap = async (key: string): Promise<number | null> => {
         const raw = await engine.getConfig?.(key);
@@ -694,6 +714,10 @@ class ProposeTakesPhase extends BaseCyclePhase {
       if (baseCap != null) extractorMaxTokens = Math.max(256, Math.floor(baseCap));
       const retryCap = await readCap('dream.propose_takes.retry_max_tokens');
       if (retryCap != null) extractorRetryMaxTokens = Math.floor(retryCap);
+      const timeoutCap = await readCap('dream.propose_takes.call_timeout_ms');
+      if (timeoutCap != null) {
+        extractorCallTimeoutMs = Math.max(EXTRACTOR_CALL_TIMEOUT_FLOOR_MS, Math.floor(timeoutCap));
+      }
     } catch { /* keep defaults */ }
     extractorRetryMaxTokens = Math.max(extractorMaxTokens, extractorRetryMaxTokens);
 
@@ -863,6 +887,12 @@ class ProposeTakesPhase extends BaseCyclePhase {
           // #4494: configurable output caps (see resolution above).
           maxTokens: extractorMaxTokens,
           retryMaxTokens: extractorRetryMaxTokens,
+          // Never let one call run past the phase budget: the deadline check
+          // at the top of this loop only runs BETWEEN pages.
+          callTimeoutMs: Math.min(
+            extractorCallTimeoutMs,
+            Math.max(EXTRACTOR_CALL_TIMEOUT_FLOOR_MS, deadlineMs - (Date.now() - phaseStartMs)),
+          ),
         });
       } catch (err) {
         result.llm_calls_failed += 1;
