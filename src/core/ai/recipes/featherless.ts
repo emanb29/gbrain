@@ -28,10 +28,10 @@ import type { Recipe } from '../types.ts';
  * fiction. `canonicalLookup` misses return undefined and cost estimators
  * degrade gracefully (unknown-cost), which is the honest result here.
  *
- * The empty `models: []` lists are advisory: the openai-compat tier accepts
- * arbitrary model ids at the gateway (the provider surfaces `model_not_found`
- * if the id is wrong), and a config-selected model is additionally registered
- * into the gateway's extended-model allowlist at configure time.
+ * The empty `models: []` lists are advisory: `assertTouchpoint` only checks
+ * that the recipe declares the touchpoint, never the model id, so any
+ * Featherless catalog id is accepted and a wrong one surfaces from the
+ * provider as `model_not_found` at call time.
  */
 export const featherless: Recipe = {
   id: 'featherless',
