@@ -68,7 +68,7 @@ import { createGlobalLlmHaltTracker, haltedClassOf, type GlobalLlmErrorClass } f
 import { importFromContent } from '../import-file.ts';
 import { serializeMarkdown } from '../markdown.ts';
 import { truncateUtf8 } from '../text-safe.ts';
-import { BudgetExhausted, BudgetTracker, isModelPriceable } from '../budget/budget-tracker.ts';
+import { BudgetExhausted, BudgetTracker, isModelPriceable, loadPricingOverrides } from '../budget/budget-tracker.ts';
 import { writeReceipt } from '../extract/receipt-writer.ts';
 import { upsertExtractRollup } from '../extract/rollup-writer.ts';
 import { createHash } from 'crypto';
@@ -792,7 +792,11 @@ export async function runPhaseExtractAtoms(
   // it warns once and proceeds. Because this phase always set a cap, every
   // non-Anthropic model tripped that hard-fail on the first item, latched
   // `budgetExhausted`, and skipped the entire workload while reporting ok.
-  const priceable = isModelPriceable(extractModel, 'chat');
+  // Operator price overrides reach this tracker too: the phase's own embeds
+  // (atom chunking) route through it, and a capped tracker fails closed on any
+  // model missing from the shipped tables.
+  const pricingOverrides = await loadPricingOverrides(engine);
+  const priceable = isModelPriceable(extractModel, 'chat', pricingOverrides);
   if (!priceable) {
     console.error(
       `[extract_atoms] model "${extractModel}" is not in the pricing maps; ` +
@@ -802,6 +806,7 @@ export async function runPhaseExtractAtoms(
   const budgetTracker = new BudgetTracker({
     maxCostUsd: priceable ? budgetCap : undefined,
     label: 'cycle.extract_atoms',
+    pricingOverrides,
   });
 
   // v0.41.19.0 (T3): throttled yield helper. Fires `opts.yieldDuringPhase`

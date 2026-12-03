@@ -98,6 +98,9 @@ export const CANONICAL_PRICING: Record<string, ModelPricing> = {
   // don't need a time-bombed edit when the promo lapses.
   'anthropic:claude-sonnet-5':            anthro( 3.00, 15.00),
   'anthropic:claude-sonnet-4-6':          anthro( 3.00, 15.00),
+  // Haiku 5.5: $0.10 in / $0.50 out for prompts up to 100K tokens (the
+  // >100K tier, $0.50/$2.50, is not modeled; gbrain's Haiku calls stay small).
+  'anthropic:claude-haiku-5-5':           anthro( 0.10,  0.50),
   // Haiku 4.5 — both the dateless canonical id and the dated snapshot.
   'anthropic:claude-haiku-4-5':           anthro( 1.00,  5.00),
   'anthropic:claude-haiku-4-5-20251001':  anthro( 1.00,  5.00),
