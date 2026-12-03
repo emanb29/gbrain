@@ -89,3 +89,17 @@ export function resolveAnthropicKey(): string | undefined {
   }
   return undefined;
 }
+
+/**
+ * Request headers that scope an Anthropic call to a workspace. An
+ * organization-level (service-account) key is not bound to one workspace, and
+ * the API rejects its requests unless each carries `anthropic-workspace-id`.
+ * Set ANTHROPIC_WORKSPACE_ID alongside such a key; workspace-scoped keys need
+ * nothing. Returns undefined when unset so callers can spread it as-is.
+ */
+export function anthropicWorkspaceHeaders(
+  env: Record<string, string | undefined> = process.env,
+): Record<string, string> | undefined {
+  const id = env.ANTHROPIC_WORKSPACE_ID?.trim();
+  return id ? { 'anthropic-workspace-id': id } : undefined;
+}

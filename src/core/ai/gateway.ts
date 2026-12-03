@@ -57,7 +57,7 @@ import { snapshotConfigReader } from '../config-snapshot.ts';
 import { parseLlmJson } from '../llm-json.ts';
 import type { BrainEngine } from '../engine.ts';
 import { dimsProviderOptions } from './dims.ts';
-import { hasAnthropicKey, stashGatewayAnthropicKeyFromEnv } from './anthropic-key.ts';
+import { anthropicWorkspaceHeaders, hasAnthropicKey, stashGatewayAnthropicKeyFromEnv } from './anthropic-key.ts';
 import { AIConfigError, AITransientError, normalizeAIError } from './errors.ts';
 import { runGuardrails, hasGuardrails, type GuardrailHook } from '../guardrails.ts';
 import { loadConfig } from '../config.ts';
@@ -2808,7 +2808,8 @@ function instantiateExpansion(recipe: Recipe, modelId: string, cfg: AIGatewayCon
       const apiKey = cfg.env.ANTHROPIC_API_KEY;
       if (!apiKey) throw new AIConfigError(`Anthropic expansion requires ANTHROPIC_API_KEY.`, recipe.setup_hint);
       const baseURL = resolveNativeBaseUrl('anthropic', cfg);
-      return createAnthropic({ apiKey, ...(baseURL ? { baseURL } : {}) }).languageModel(modelId);
+      const headers = anthropicWorkspaceHeaders(cfg.env);
+      return createAnthropic({ apiKey, ...(baseURL ? { baseURL } : {}), ...(headers ? { headers } : {}) }).languageModel(modelId);
     }
     case 'claude-cli': {
       // The CLI handles its own auth (OAuth session); spawn the subprocess
@@ -3638,7 +3639,8 @@ function instantiateChat(recipe: Recipe, modelId: string, cfg: AIGatewayConfig):
       const apiKey = cfg.env.ANTHROPIC_API_KEY;
       if (!apiKey) throw new AIConfigError(`Anthropic chat requires ANTHROPIC_API_KEY.`, recipe.setup_hint);
       const baseURL = resolveNativeBaseUrl('anthropic', cfg);
-      return createAnthropic({ apiKey, ...(baseURL ? { baseURL } : {}) }).languageModel(modelId);
+      const headers = anthropicWorkspaceHeaders(cfg.env);
+      return createAnthropic({ apiKey, ...(baseURL ? { baseURL } : {}), ...(headers ? { headers } : {}) }).languageModel(modelId);
     }
     case 'claude-cli': {
       // The CLI handles its own auth (OAuth session managed by `claude`
